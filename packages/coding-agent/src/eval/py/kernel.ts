@@ -419,6 +419,8 @@ export class PythonKernel extends BaseKernel {
 		// Logs what each cell, and the Python, Node and Bun it starts, change once the cell names a touch channel
 		// (`PI_TOUCH_SOCK` / `PI_TOUCH_ID`; see ../touch-hook/env.ts).
 		Object.assign(spawnEnv, touchHookEnv(await touchHookDir(), spawnEnv));
+		// The spawn gate refuses native extensions changed after the omp session began.
+		spawnEnv.PI_EVAL_GATE_EPOCH = String(performance.timeOrigin / 1000);
 		spawnEnv.PYTHONUNBUFFERED = "1";
 		spawnEnv.PYTHONIOENCODING = "utf-8";
 		// UTF-8 mode: text-mode subprocess pipes otherwise decode with the ANSI code page on

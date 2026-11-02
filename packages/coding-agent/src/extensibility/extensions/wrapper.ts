@@ -296,13 +296,17 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		return context?.toolSecrets?.sanitizeArguments(args, this.tool.name) ?? args;
 	}
 
-	async #execute(
+	async #gate(
 		toolCallId: string,
 		params: Static<TParameters>,
 		signal?: AbortSignal,
-		onUpdate?: AgentToolUpdateCallback<TDetails, TParameters>,
 		context?: AgentToolContext,
-	): Promise<AgentToolResult<TDetails, TParameters>> {
+	): Promise<{
+		effectiveParams: Static<TParameters>;
+		privateParams: Static<TParameters>;
+		loopDispatchedToolCall: boolean;
+		pendingAdditionalContext: string | undefined;
+	}> {
 		// The agent loop emits `tool_call` at arg-prep time (session
 		// `beforeToolCall` wiring) so a handler revision lands before access
 		// scheduling and `tool_execution_start`. Consume the marker
@@ -608,7 +612,40 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				context.providerSafetyApproved = true;
 			}
 		}
+		return { effectiveParams, privateParams, loopDispatchedToolCall, pendingAdditionalContext };
+	}
 
+	async authorize(
+		toolCallId: string,
+		params: Static<TParameters>,
+		signal?: AbortSignal,
+		context?: AgentToolContext,
+	): Promise<void> {
+		const gate = await withToolApprovalScope(() => this.#gate(toolCallId, params, signal, context));
+		// Nothing executes after a judge-only call, so any preflight state opened for it is released.
+		if (!gate.loopDispatchedToolCall) this.runner.cancelToolCallPreflight?.(toolCallId);
+		if (!Bun.deepEquals(gate.effectiveParams, params)) {
+			throw new Error(
+				`Tool "${this.tool.name}" input was revised by an extension; a judge-only call cannot run a different input.`,
+			);
+		}
+	}
+
+	async #execute(
+		toolCallId: string,
+		params: Static<TParameters>,
+		signal?: AbortSignal,
+		onUpdate?: AgentToolUpdateCallback<TDetails, TParameters>,
+		context?: AgentToolContext,
+	): Promise<AgentToolResult<TDetails, TParameters>> {
+		const { effectiveParams, privateParams, loopDispatchedToolCall, pendingAdditionalContext } = await this.#gate(
+			toolCallId,
+			params,
+			signal,
+			context,
+		);
+		const secrets = context?.toolSecrets;
+		const toolName = this.tool.name;
 		// Execute the actual tool
 		let result: AgentToolResult<TDetails, TParameters>;
 		let executionError: Error | undefined;
