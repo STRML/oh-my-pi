@@ -207,6 +207,7 @@ import { type MentionablePrelude, mentionedPrelude, switchPrelude } from "../eva
 import type { EvalPreludeDefinition } from "../eval/preludes";
 import { livePythonKernelsOwnedBy, type PythonResult } from "../eval/py/executor";
 import { PythonMemoryGuard } from "../eval/py/memory-guard";
+import type { EvalSpawnBashInput } from "../eval/spawn-gate";
 import { EVAL_STATE_CONTEXT_TYPE, formatEvalStateContext, isEvalStateContext } from "../eval/state";
 import { WorkPoolRegistry } from "../task/workpool";
 import { type BashResult, drainAbortedShells, releaseShellSessions } from "../exec/bash-executor";
@@ -9657,6 +9658,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Looks up an enabled eval-bridge tool with the session's permission gate applied. */
 	getToolForEvalBridge(name: string): AgentTool | undefined {
 		return this.#tools.getToolForEvalBridge(name);
+	}
+
+	/** Judges an eval-kernel spawn as a bash call without running it. */
+	authorizeEvalSpawn(
+		input: EvalSpawnBashInput,
+		toolCallId: string,
+		signal?: AbortSignal,
+		context?: AgentToolContext,
+	): Promise<void> {
+		return this.#tools.authorizeEvalSpawn(input, toolCallId, signal, context);
 	}
 
 	/** Names currently authorized through the eval bridge. */
