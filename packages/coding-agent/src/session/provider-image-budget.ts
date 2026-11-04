@@ -246,8 +246,17 @@ export function steppedExcess(excess: number, budget: number, stepPercent = DEFA
 }
 
 /**
+ * Images to drop for `excess` over the cap, rounded up to a multiple of `batch` (never past `total`). The set of
+ * dropped images is a pure function of the count, so the prompt prefix changes once per `batch` new images.
+ */
+export function batchedImageDrops(excess: number, total: number, batch: number | undefined): number {
+	if (!batch || batch <= 1) return excess;
+	return Math.min(total, Math.ceil(excess / batch) * batch);
+}
+
+/**
  * Drops oldest transient image blocks so outgoing vision requests fit the active provider's image cap,
- * evicting in {@link steppedExcess} steps.
+ * evicting in {@link steppedExcess} steps unless the model sets `imageDropBatch`.
  *
  * {@link countImages} counts exactly the roles {@link clampImages} can drop, so the
  * budget is always fully spendable and the clamp never evicts an input image
@@ -262,8 +271,14 @@ export function clampProviderContextImages(
 	const metadataWire = sendsComputerScreenshotMetadata(model);
 	const totalImages = countImages(context, metadataWire);
 	const budget = providerImageBudget(model);
-	if (totalImages <= budget) return context;
-	const remainingDrops = Math.min(totalImages, steppedExcess(totalImages - budget, budget, evictionStepPercent));
+	const excess = totalImages - budget;
+	if (excess <= 0) return context;
+	const remainingDrops = Math.min(
+		totalImages,
+		model.imageDropBatch
+			? batchedImageDrops(excess, totalImages, model.imageDropBatch)
+			: steppedExcess(excess, budget, evictionStepPercent),
+	);
 	return clampImages(context, {
 		remainingDrops,
 		inlineBytes: 0,
