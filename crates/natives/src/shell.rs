@@ -939,10 +939,10 @@ impl Shell {
 			env: options.env,
 			timeout_ms: options.timeout_ms,
 			filesystem: options.filesystem.map(ShellFilesystem::into_fs),
-			pipe_taps:  options.streams.map(|streams| Arc::clone(&streams.taps)),
-			trace:      options.trace.map(|trace| Arc::clone(&trace.inner)),
-			speech:     options.speech.map(ShellSpeech::into_host),
-			commands:   options.commands.map(ShellCommands::into_commands),
+			pipe_taps: options.streams.map(|streams| Arc::clone(&streams.taps)),
+			trace: options.trace.map(|trace| Arc::clone(&trace.inner)),
+			speech: options.speech.map(ShellSpeech::into_host),
+			commands: options.commands.map(ShellCommands::into_commands),
 		};
 		task::future(env, "shell.run", async move {
 			let (chunk_tx, drain_handle) = bridge_chunks(on_chunk);

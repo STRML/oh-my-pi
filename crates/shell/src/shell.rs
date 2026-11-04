@@ -43,8 +43,7 @@ use crate::{
 	output_decode::CaptureDecoder,
 	session::{
 		Children, Image, LatestImage, Resolution, RunExpect, RunOptions, RunOutcome, RunStdio,
-		Session, SessionConfig,
-		SessionError,
+		Session, SessionConfig, SessionError,
 	},
 	taps::PipeTaps,
 	vfs::VfsFs,
