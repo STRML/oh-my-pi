@@ -33,6 +33,7 @@ import {
 	repairHeredocContinuations,
 	type ShellCommands,
 	ShellDeadline,
+	type ShellRunExpect,
 	shellBuiltins,
 } from "@oh-my-pi/pi-natives";
 import { $which, isEnoent, logger, prompt, spillUrl } from "@oh-my-pi/pi-utils";
@@ -555,6 +556,25 @@ export interface BashToolInput {
 	/** Report matching output lines after promotion, or while a named service runs. */
 	notify?: string;
 	pty?: boolean;
+	/** Internal review token, deliberately absent from every model-facing schema. */
+	shellState?: unknown;
+}
+
+function reviewedShellState(value: unknown): ShellRunExpect | undefined {
+	if (value === undefined) return undefined;
+	if (typeof value !== "object" || value === null || !("state" in value) || !("files" in value)) {
+		throw new ToolError("Invalid shellState");
+	}
+	const hash = (text: unknown): text is string => typeof text === "string" && /^[0-9a-f]{64}$/i.test(text);
+	if (!hash(value.state) || !Array.isArray(value.files)) throw new ToolError("Invalid shellState");
+	const files: ShellRunExpect["files"] = [];
+	for (const file of value.files) {
+		if (typeof file !== "object" || file === null || typeof file.path !== "string" || !hash(file.sha256)) {
+			throw new ToolError("Invalid shellState");
+		}
+		files.push({ path: file.path, sha256: file.sha256 });
+	}
+	return { state: value.state, files };
 }
 
 const PTY_BOARD_COMMAND_MAX = 60;
@@ -2019,12 +2039,17 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			ready: rawReady,
 			notify: rawNotify,
 			pty,
+			shellState: rawShellState,
 		}: BashToolInput,
 		ran: { cwd?: string; cdSeparator?: ";" },
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<BashToolDetails>,
 		ctx?: AgentToolContext,
 	): Promise<AgentToolResult<BashToolDetails>> {
+		const shellState = reviewedShellState(rawShellState);
+		if (shellState && (pty === true || rawAsync === true || blankToUndefined(rawName) !== undefined)) {
+			throw new ToolError("shellState requires a persistent foreground shell");
+		}
 		let command = rawCommand;
 		// The session this call belongs to, captured before any await: a session
 		// change while the call waits must not move it into the new session's
@@ -2276,7 +2301,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const autoBgManager = this.session.asyncJobManager;
 		// At the running-job cap, fall through to direct foreground execution
 		// instead of failing every bash call until a slot frees up.
-		if (!pty && autoBgManager && !autoBgManager.atCapacity) {
+		if (!shellState && !pty && autoBgManager && !autoBgManager.atCapacity) {
 			const foregroundWaitMs =
 				this.session.timedPromotion !== false ? resolveAutoBackgroundWaitMs(timeoutMs) : undefined;
 			// A tool command about to ask the user promotes the run to the background at once.
@@ -2419,6 +2444,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			: // executeBash runs its OWN direnv preflight internally — pass the RAW
 				// command here so the unset prefix is not applied twice.
 				await executeBash(command, {
+					expect: shellState,
 					cwd: commandCwd,
 					env: sessionEnv,
 					sessionKey: sessionId,
