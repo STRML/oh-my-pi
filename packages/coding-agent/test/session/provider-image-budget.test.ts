@@ -247,6 +247,20 @@ async function anthropicRequestBody(model: Model<"anthropic-messages">, context:
 }
 
 describe("provider context image budgets", () => {
+	it("drops oldest images in batches when imageDropBatch is set, so history changes once per batch", () => {
+		const model = { ...UMANS_MODEL, imageCountBudget: 4, imageDropBatch: 3 };
+		const kept = (count: number) =>
+			imageData(
+				clampProviderContextImages(ctx(seq(count, i => user([text(`text-${i}`), image(`image-${i}`)], i))), model),
+			);
+		expect(kept(4)).toEqual(["image-0", "image-1", "image-2", "image-3"]);
+		// Five, six and seven images all drop the same three, so the prompt prefix stays put.
+		expect(kept(5)).toEqual(["image-3", "image-4"]);
+		expect(kept(6)).toEqual(["image-3", "image-4", "image-5"]);
+		expect(kept(7)).toEqual(["image-3", "image-4", "image-5", "image-6"]);
+		expect(kept(8)).toEqual(["image-6", "image-7"]);
+	});
+
 	it("drops the oldest images above the provider count cap, noting them beside preserved text", () => {
 		const context = ctx(seq(31, i => user([text(`text-${i}`), image(`image-${i}`)], i)));
 		const clamped = clampProviderContextImages(context, UMANS_MODEL);
