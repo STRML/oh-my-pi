@@ -5,7 +5,7 @@
 #[cfg(windows)]
 use std::collections::HashSet;
 use std::{
-	collections::HashMap,
+	collections::{BTreeMap, HashMap},
 	fs,
 	io::{self},
 	path::Path,
@@ -22,6 +22,7 @@ use bytes::Bytes;
 use flume::Sender;
 use omp_builtins::extras::SpeechHost;
 use omp_vfs::Fs;
+use sha2::{Digest as _, Sha256};
 #[cfg(not(unix))]
 use tokio::io::AsyncReadExt as _;
 use tokio::{sync::Mutex as TokioMutex, time};
@@ -31,6 +32,7 @@ pub use crate::git::GIT_REPO_LOCATION_ENV_VARS;
 use crate::{
 	bash::{
 		JobToken, PipeMirror, PipeTap, TapSite, exported_function_name,
+		store::OptId,
 		trace::{RunTrace, SegmentSource, viz::model::NodeKey},
 	},
 	cancel::{AbortReason, AbortToken, CancelToken},
@@ -40,8 +42,8 @@ use crate::{
 	mounts::Mounts,
 	output_decode::CaptureDecoder,
 	session::{
-		Children, Image, LatestImage, RunOptions, RunOutcome, RunStdio, Session, SessionConfig,
-		SessionError, UnitControl,
+		Children, Image, LatestImage, Resolution, RunExpect, RunOptions, RunOutcome, RunStdio,
+		Session, SessionConfig, SessionError, UnitControl,
 	},
 	taps::PipeTaps,
 	units::{UnitExit, UnitFamily, UnitInfo, UnitListener},
@@ -150,10 +152,22 @@ async fn requested_cwd(
 	filesystem: &omp_vfs::Fs,
 	cwd: Option<&str>,
 ) -> Result<Option<BString>> {
+	requested_cwd_on(&core.slot, &core.cwd, filesystem, cwd).await
+}
+
+/// [`requested_cwd`] for a session before its core exists: `slot` and
+/// `current` stand in for the core's, and `filesystem` is the one the target
+/// must exist on.
+async fn requested_cwd_on(
+	slot: &VfsFs,
+	current: &[u8],
+	filesystem: &omp_vfs::Fs,
+	cwd: Option<&str>,
+) -> Result<Option<BString>> {
 	let Some(cwd) = cwd else {
 		return Ok(None);
 	};
-	if working_dir_matches(&core.cwd, cwd) {
+	if working_dir_matches(current, cwd) {
 		return Ok(None);
 	}
 	let path = Path::new(cwd);
@@ -171,7 +185,7 @@ async fn requested_cwd(
 	} else {
 		return Err(Error::msg(format!("Failed to set cwd: {cwd} is not an absolute path")));
 	};
-	match core.slot.over(filesystem).metadata(&target).await {
+	match slot.over(filesystem).metadata(&target).await {
 		Ok(metadata) if metadata.file_type().is_dir() => Ok(Some(path_bytes(&target))),
 		Ok(_) => Err(Error::msg(format!("Failed to set cwd: {cwd}: Not a directory"))),
 		Err(err) => Err(Error::msg(format!("Failed to set cwd: {cwd}: {err}"))),
@@ -206,6 +220,7 @@ pub struct ShellOptions {
 }
 
 struct ShellRunConfig {
+	expect:       Option<RunExpect>,
 	observe_jobs: bool,
 	job_limit:    Option<u32>,
 	command:      String,
@@ -227,6 +242,7 @@ struct ShellRunConfig {
 
 #[derive(Debug, Clone, Default)]
 pub struct ShellRunOptions {
+	pub expect:       Option<RunExpect>,
 	pub observe_jobs: bool,
 	pub job_limit:    Option<u32>,
 	pub command:      String,
@@ -266,6 +282,7 @@ pub struct MinimizerResult {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ShellRunResult {
 	pub jobs:        Vec<UnitInfo>,
+	pub refused:     Option<String>,
 	pub exit_code:   Option<i32>,
 	pub cancelled:   bool,
 	pub timed_out:   bool,
@@ -322,16 +339,41 @@ impl SessionHandles {
 	}
 }
 
+/// Live shell state for a reviewer. Inspection never creates a session.
+#[derive(Debug, Clone)]
+pub struct ShellInspectReport {
+	pub fingerprint:      [u8; 32],
+	pub resolution:       Vec<(BString, Resolution)>,
+	pub hooks:            Vec<String>,
+	pub options_changed:  Vec<String>,
+	pub exports_changed:  Vec<String>,
+	pub snapshot_changed: bool,
+	pub home:             Option<String>,
+	pub path:             Option<String>,
+}
+
+#[derive(Default)]
+struct ReviewBaseline {
+	snapshot_pinned:  bool,
+	snapshot_sha:     Option<[u8; 32]>,
+	snapshot_changed: bool,
+	exports:          Option<BTreeMap<BString, [u8; 32]>>,
+	options:          Option<BTreeMap<OptId, bool>>,
+}
+
+type SharedReviewBaseline = Arc<parking_lot::Mutex<ReviewBaseline>>;
+
 pub struct Shell {
-	unit_family: Arc<UnitFamily>,
-	session:     Arc<TokioMutex<Option<ShellSessionCore>>>,
-	abort_state: ShellAbortState,
-	config:      ShellConfig,
-	active:      ActiveSession,
+	unit_family:     Arc<UnitFamily>,
+	review_baseline: SharedReviewBaseline,
+	session:         Arc<TokioMutex<Option<ShellSessionCore>>>,
+	abort_state:     ShellAbortState,
+	config:          ShellConfig,
+	active:          ActiveSession,
 	/// The shell is this process's own ([`Shell::for_process`]).
-	process:     bool,
+	process:         bool,
 	/// The URL mounts of the session (`urlmap`); a fork starts with a copy.
-	mounts:      Mounts,
+	mounts:          Mounts,
 }
 
 impl Shell {
@@ -391,6 +433,7 @@ impl Shell {
 		Self {
 			session: Arc::new(TokioMutex::new(None)),
 			unit_family: Arc::default(),
+			review_baseline: SharedReviewBaseline::default(),
 			abort_state: ShellAbortState::default(),
 			config,
 			active: ActiveSession::default(),
@@ -452,6 +495,7 @@ impl Shell {
 	) -> Result<ShellRunResult> {
 		let taps = options.pipe_taps.clone();
 		let run_config = ShellRunConfig {
+			expect:       options.expect,
 			observe_jobs: options.observe_jobs,
 			job_limit:    options.job_limit,
 			command:      options.command,
@@ -470,6 +514,7 @@ impl Shell {
 			self.active.clone(),
 			self.config.clone(),
 			self.unit_family.clone(),
+			self.review_baseline.clone(),
 			self.process,
 			self.mounts.clone(),
 			run_config,
@@ -481,6 +526,46 @@ impl Shell {
 			taps.end();
 		}
 		result
+	}
+
+	pub async fn inspect(&self, names: Vec<BString>) -> Option<ShellInspectReport> {
+		let guard = self.session.try_lock().ok()?;
+		let core = guard.as_ref()?;
+		let report = core.session.inspect(names).await.ok()?;
+		let exports: BTreeMap<_, _> = report.exports.into_iter().collect();
+		let baseline = self.review_baseline.lock();
+		let original = baseline.exports.as_ref()?;
+		let mut exports_changed: Vec<_> = original
+			.keys()
+			.chain(exports.keys())
+			.filter(|name| original.get(*name) != exports.get(*name))
+			.map(|name| name.to_str_lossy().into_owned())
+			.collect();
+		exports_changed.sort_unstable();
+		exports_changed.dedup();
+		let options_changed = baseline
+			.options
+			.as_ref()
+			.map_or(report.options_changed, |original| {
+				let mut changed: Vec<_> = report
+					.options
+					.iter()
+					.filter(|(option, value)| original.get(option) != Some(value))
+					.map(|(option, _)| option.to_string())
+					.collect();
+				changed.sort();
+				changed
+			});
+		Some(ShellInspectReport {
+			fingerprint: report.fingerprint,
+			resolution: report.resolution,
+			hooks: report.hooks,
+			options_changed,
+			exports_changed,
+			snapshot_changed: baseline.snapshot_changed,
+			home: report.home.map(|value| value.to_str_lossy().into_owned()),
+			path: report.path.map(|value| value.to_str_lossy().into_owned()),
+		})
 	}
 
 	pub async fn abort(&self) {
@@ -585,8 +670,9 @@ pub async fn execute_shell(
 		extras:        options.extras,
 	};
 	let run_config = ShellRunConfig {
+		expect:       None,
 		observe_jobs: false,
-		job_limit: None,
+		job_limit:    None,
 		command: options.command,
 		cwd: options.cwd,
 		env: options.env,
@@ -631,11 +717,12 @@ pub async fn execute_shell_streams(
 		extras:        options.extras,
 	};
 	let run_config = ShellRunConfig {
+		expect:       None,
+		observe_jobs: false,
+		job_limit:    None,
 		command:      options.command,
 		cwd:          options.cwd,
 		env:          options.env,
-		observe_jobs: false,
-		job_limit:    None,
 		minimizer:    None,
 		filesystem:   None,
 		pipe_taps:    None,
@@ -675,6 +762,7 @@ const CANCEL_READER_GRACE: Duration = Duration::from_millis(1250);
 /// What a run reports when it ends normally.
 struct CommandResult {
 	jobs:        Vec<UnitInfo>,
+	refused:     Option<String>,
 	status:      i32,
 	exited:      bool,
 	minimized:   Option<MinimizerResult>,
@@ -695,6 +783,7 @@ impl CommandResult {
 	) -> Self {
 		Self {
 			jobs: std::mem::take(&mut session.jobs),
+			refused: None,
 			status,
 			exited,
 			minimized,
@@ -707,12 +796,13 @@ impl CommandResult {
 	fn into_run_result(self) -> ShellRunResult {
 		ShellRunResult {
 			jobs:        self.jobs,
-			exit_code:   Some(self.status),
+			refused:     self.refused.clone(),
+			exit_code:   self.refused.is_none().then_some(self.status),
 			cancelled:   false,
 			timed_out:   false,
 			exited:      self.exited,
 			minimized:   self.minimized,
-			working_dir: Some(self.working_dir),
+			working_dir: self.refused.is_none().then_some(self.working_dir),
 			moved_cwd:   self.moved_cwd,
 			errexit:     self.errexit,
 		}
@@ -723,6 +813,7 @@ impl CommandResult {
 const fn cancelled_result(reason: AbortReason) -> ShellRunResult {
 	ShellRunResult {
 		jobs:        Vec::new(),
+		refused:     None,
 		exit_code:   None,
 		cancelled:   matches!(reason, AbortReason::Signal),
 		timed_out:   matches!(reason, AbortReason::Timeout),
@@ -734,18 +825,62 @@ const fn cancelled_result(reason: AbortReason) -> ShellRunResult {
 	}
 }
 
+fn refused_command(reason: &str) -> CommandResult {
+	CommandResult {
+		jobs:        Vec::new(),
+		status:      1,
+		exited:      false,
+		refused:     Some(reason.to_owned()),
+		minimized:   None,
+		working_dir: String::new(),
+		moved_cwd:   false,
+		errexit:     false,
+	}
+}
+
+/// Pin before sourcing, including when setup is later cancelled.
+async fn pin_snapshot(config: &ShellConfig, baseline: &SharedReviewBaseline) {
+	let sha = if let Some(path) = config.snapshot_path.as_ref() {
+		Some(match tokio::fs::read(path).await {
+			Ok(bytes) => Sha256::digest(bytes).into(),
+			Err(_) => [0; 32],
+		})
+	} else {
+		None
+	};
+	let mut baseline = baseline.lock();
+	if baseline.snapshot_pinned {
+		baseline.snapshot_changed |= baseline.snapshot_sha != sha;
+	} else {
+		baseline.snapshot_pinned = true;
+		baseline.snapshot_sha = sha;
+	}
+}
+
 async fn run_shell_session(
 	session: Arc<TokioMutex<Option<ShellSessionCore>>>,
 	abort_state: ShellAbortState,
 	active: ActiveSession,
 	config: ShellConfig,
-	unit_family: Arc<UnitFamily>,
+	unit_family:     Arc<UnitFamily>,
+	review_baseline: SharedReviewBaseline,
 	process: bool,
 	mounts: Mounts,
 	run_config: ShellRunConfig,
 	on_chunk: Option<Sender<String>>,
 	ct: &mut CancelToken,
 ) -> Result<ShellRunResult> {
+	// A token cannot wait for or create another shell. Keep this guard until
+	// submission so refusal cannot interfere with an existing run's abort state.
+	let prelocked = if run_config.expect.is_some() {
+		match session.clone().try_lock_owned() {
+			Ok(guard) if guard.is_some() => Some(guard),
+			Ok(_) => return Ok(refused_command("shell session unavailable").into_run_result()),
+			Err(_) => return Ok(refused_command("shell session busy").into_run_result()),
+		}
+	} else {
+		None
+	};
 	let tokio_cancel = CancellationToken::new();
 	let run = abort_state.next_run();
 	let mut run_task = tokio::spawn({
@@ -755,13 +890,33 @@ async fn run_shell_session(
 		let tokio_cancel = tokio_cancel.clone();
 		let at = ct.emplace_abort_token();
 		async move {
-			let mut session_guard = session.lock().await;
+			let mut session_guard = match prelocked {
+				Some(guard) => guard,
+				None => session.clone().lock_owned().await,
+			};
 			let core = if let Some(core) = &mut *session_guard {
 				core
 			} else {
-				let core =
-					create_session_as(&config, Some(&tokio_cancel), process, mounts, unit_family)
-						.await?;
+				let core = create_session_as(
+					&config,
+					Some(&tokio_cancel),
+					run_config.cwd.as_deref(),
+					Some(&review_baseline),
+					process,
+					mounts,
+					unit_family,
+				)
+				.await?;
+				let report = core.session.inspect(Vec::new()).await?;
+				{
+					let mut baseline = review_baseline.lock();
+					baseline
+						.exports
+						.get_or_insert_with(|| report.exports.into_iter().collect());
+					baseline
+						.options
+						.get_or_insert_with(|| report.options.into_iter().collect());
+				}
 				*active.lock() = Some(SessionHandles::of(&core.session));
 				session_guard.insert(core)
 			};
@@ -831,7 +986,7 @@ async fn run_shell_oneshot(
 		let tokio_cancel = tokio_cancel.clone();
 		async move {
 			// The session ends with this task: its background jobs end with it.
-			let mut session = create_session_for_run(&config, Some(&tokio_cancel)).await?;
+			let mut session = create_session_for_run(&config, Some(&tokio_cancel), None, None).await?;
 			run_shell_command(&mut session, &run_config, on_chunk, tokio_cancel).await
 		}
 	});
@@ -864,7 +1019,7 @@ async fn run_shell_oneshot_streams(
 	let mut task = tokio::spawn({
 		let tokio_cancel = tokio_cancel.clone();
 		async move {
-			let mut session = create_session_for_run(&config, Some(&tokio_cancel)).await?;
+			let mut session = create_session_for_run(&config, Some(&tokio_cancel), None, None).await?;
 			run_shell_command_streams(&mut session, &run_config, streams, tokio_cancel).await
 		}
 	});
@@ -1020,7 +1175,7 @@ fn merge_path_values(_existing: &str, incoming: &str) -> String {
 
 #[cfg(test)]
 async fn create_session(config: &ShellConfig) -> Result<ShellSessionCore> {
-	create_session_for_run(config, None).await
+	create_session_for_run(config, None, None, None).await
 }
 
 /// Copies the host environment into `vars` (the shell's starting
@@ -1120,8 +1275,19 @@ fn initial_cwd() -> BString {
 async fn create_session_for_run(
 	config: &ShellConfig,
 	cancel_token: Option<&CancellationToken>,
+	startup_cwd: Option<&str>,
+	baseline: Option<&SharedReviewBaseline>,
 ) -> Result<ShellSessionCore> {
-	create_session_as(config, cancel_token, false, Mounts::default(), Arc::default()).await
+	create_session_as(
+		config,
+		cancel_token,
+		startup_cwd,
+		baseline,
+		false,
+		Mounts::default(),
+		Arc::default(),
+	)
+	.await
 }
 
 /// [`create_session_for_run`] with `mounts` in front of its filesystem; with
@@ -1129,24 +1295,26 @@ async fn create_session_for_run(
 async fn create_session_as(
 	config: &ShellConfig,
 	cancel_token: Option<&CancellationToken>,
+	startup_cwd: Option<&str>,
+	baseline: Option<&SharedReviewBaseline>,
 	process: bool,
 	mounts: Mounts,
 	family: Arc<UnitFamily>,
 ) -> Result<ShellSessionCore> {
 	let cancel = cancel_token.cloned().unwrap_or_default();
 	let runtime = tokio::runtime::Handle::current();
-	let slot = VfsFs::with_mounts(
-		config.filesystem.with_cancellation(cancel.clone()),
-		runtime.clone(),
-		mounts,
-	);
+	let base_filesystem = config.filesystem.with_cancellation(cancel.clone());
+	let slot = VfsFs::with_mounts(base_filesystem.clone(), runtime.clone(), mounts);
 	let vars = session_vars(config);
 	let has_env_var = vars.contains_key("env");
 	let env = vars
 		.into_iter()
 		.map(|(key, value)| (BString::from(key), BString::from(value)))
 		.collect();
-	let cwd = config.seed.as_ref().map_or_else(initial_cwd, Image::cwd);
+	let initial = config.seed.as_ref().map_or_else(initial_cwd, Image::cwd);
+	let cwd = requested_cwd_on(&slot, &initial, &base_filesystem, startup_cwd)
+		.await?
+		.unwrap_or(initial);
 	// The pi utilities (and their `PI_DISABLE_*` gates), the process
 	// builtins, `nohup`, `timeout` and the `git` layers are the session's
 	// commands (`crate::tools`), configured from this environment; `exec`
@@ -1171,6 +1339,11 @@ async fn create_session_as(
 		errexit: false,
 	};
 
+	// Hash immediately before sourcing. Missing/unreadable snapshots retain
+	// run_setup's optional-source behavior and get a distinct absent sentinel.
+	if let Some(baseline) = baseline {
+		pin_snapshot(config, baseline).await;
+	}
 	// A seed already holds both.
 	if config.seed.is_none() {
 		if !has_env_var {
@@ -1434,6 +1607,7 @@ impl<'a> CommandScope<'a> {
 		RunOptions {
 			observe_units: self.options.observe_jobs,
 			unit_limit: self.options.job_limit,
+			expect: self.options.expect.clone(),
 			command,
 			env: self.env.clone(),
 			cwd,
@@ -1571,11 +1745,19 @@ async fn run_shell_command(
 	let started_in = cwd.clone().unwrap_or_else(|| session.cwd.clone());
 	let mut scope = CommandScope::new(options, cancel_token, filesystem);
 
-	let minimizer_mode = if let Some(config) = options.minimizer.as_ref() {
+	let mut minimizer_mode = if let Some(config) = options.minimizer.as_ref() {
 		minimizer::engine::mode_for(&options.command, config)
 	} else {
 		minimizer::engine::MinimizerMode::None
 	};
+
+	// A reviewed command must have one atomic check and one submission. Keep
+	// output filtering, but never split its source into separate submissions.
+	if options.expect.is_some()
+		&& matches!(minimizer_mode, minimizer::engine::MinimizerMode::SegmentedChain)
+	{
+		minimizer_mode = minimizer::engine::MinimizerMode::WholeCommand;
+	}
 
 	if options.observe_jobs
 		&& matches!(minimizer_mode, minimizer::engine::MinimizerMode::SegmentedChain)
@@ -1587,9 +1769,11 @@ async fn run_shell_command(
 		});
 	}
 
-	let (status, exited, minimized) = match minimizer_mode {
+	let (status, exited, minimized, refused) = match minimizer_mode {
 		minimizer::engine::MinimizerMode::SegmentedChain => {
-			run_shell_command_segmented_chain(session, &scope, cwd, on_chunk).await?
+			let (status, exited, minimized) =
+				run_shell_command_segmented_chain(session, &scope, cwd, on_chunk).await?;
+			(status, exited, minimized, None)
 		},
 		minimizer::engine::MinimizerMode::WholeCommand | minimizer::engine::MinimizerMode::None => {
 			run_shell_command_single(session, &scope, cwd, on_chunk, minimizer_mode).await?
@@ -1606,7 +1790,10 @@ async fn run_shell_command(
 		group.published = true;
 	}
 
-	Ok(CommandResult::ended(session, &started_in, status, exited, minimized))
+	Ok(CommandResult {
+		refused,
+		..CommandResult::ended(session, &started_in, status, exited, minimized)
+	})
 }
 
 async fn run_shell_command_single(
@@ -1615,7 +1802,7 @@ async fn run_shell_command_single(
 	cwd: Option<BString>,
 	on_chunk: Option<Sender<String>>,
 	minimizer_mode: minimizer::engine::MinimizerMode,
-) -> Result<(i32, bool, Option<MinimizerResult>)> {
+) -> Result<(i32, bool, Option<MinimizerResult>, Option<String>)> {
 	debug_assert!(!matches!(minimizer_mode, minimizer::engine::MinimizerMode::SegmentedChain));
 	let options = scope.options;
 
@@ -1685,7 +1872,7 @@ async fn run_shell_command_single(
 		}
 	}
 
-	Ok((status, exited, minimized_out))
+	Ok((status, exited, minimized_out, command_run.outcome.refused))
 }
 
 /// The source of a chain segment whose failure must not trip `set -e`: the
@@ -1705,19 +1892,25 @@ async fn run_shell_command_segmented_chain(
 	let options = scope.options;
 	let unsegmented = minimizer::engine::MinimizerMode::None;
 	let Some(config) = options.minimizer.as_ref() else {
-		return run_shell_command_single(session, scope, cwd, on_chunk, unsegmented).await;
+		return run_shell_command_single(session, scope, cwd, on_chunk, unsegmented)
+			.await
+			.map(|(status, exited, minimized, _)| (status, exited, minimized));
 	};
 
 	// When minimizer is disabled, don't segment — stream the original single
 	// path.
 	if !config.enabled {
-		return run_shell_command_single(session, scope, cwd, on_chunk, unsegmented).await;
+		return run_shell_command_single(session, scope, cwd, on_chunk, unsegmented)
+			.await
+			.map(|(status, exited, minimized, _)| (status, exited, minimized));
 	}
 
 	let minimizer::plan::CommandPlan::Chain { segments } =
 		minimizer::plan::analyze(&options.command)
 	else {
-		return run_shell_command_single(session, scope, cwd, on_chunk, unsegmented).await;
+		return run_shell_command_single(session, scope, cwd, on_chunk, unsegmented)
+			.await
+			.map(|(status, exited, minimized, _)| (status, exited, minimized));
 	};
 
 	let mut cwd = cwd;
