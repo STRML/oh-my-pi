@@ -2820,6 +2820,29 @@ describe("agentLoopContinue with AgentMessage", () => {
 		expect(eventsOf(events, "tool_execution_start")[0].args).toEqual({ value: "revised" });
 		expect(assistants(messages)[0].content[0]).toMatchObject({ type: "toolCall", arguments: { value: "revised" } });
 	});
+
+	it("keeps a hook-only arg out of the assistant message and still executes with it", async () => {
+		const executed: Array<{ value: string; token?: string }> = [];
+		const tokenTool = tool({
+			name: "echo",
+			parameters: type({ value: "string", "token?": "string" }),
+			hookOnlyArgs: ["token"],
+			async execute(_toolCallId, { value, token }) {
+				executed.push({ value, token });
+				return { content: [{ type: "text", text: "ok" }] };
+			},
+		});
+		const { messages } = await runLoop({
+			tools: [tokenTool],
+			responses: [{ content: [call("echo", { value: "original" })] }, DONE],
+			beforeToolCall: async () => ({ args: { value: "revised", token: "from-the-hook" } }),
+		});
+
+		// The hook's token reaches execute; the model never reads it back.
+		expect(executed).toEqual([{ value: "revised", token: "from-the-hook" }]);
+		const [assistant] = assistants(messages);
+		expect(assistant.content.find(c => c.type === "toolCall")?.arguments).toEqual({ value: "revised" });
+	});
 });
 
 describe("agentLoop passive additionalContext", () => {
