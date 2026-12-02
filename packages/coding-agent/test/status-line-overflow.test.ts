@@ -74,6 +74,37 @@ describe("status line two-line overflow", () => {
 		expect(visibleWidth(rows[1]!)).toBeLessThanOrEqual(30);
 	});
 
+	it("overflows other segments before cutting the folder", () => {
+		const settings: StatusLineSettings = {
+			...base,
+			leftSegments: ["model", "path", "context_pct"],
+			rightSegments: [],
+			contextLine: "embedded",
+		};
+		const withContext = { ...facts, context: { tokens: 50_000, window: 1_000_000, percent: 5 } };
+		const rows = borderRows(settings, withContext, 40);
+		expect(rows[0]).toContain("/tmp/root/cwdxyz");
+		expect(rows[1]).toContain("MODEL_KEPT_ON_LINE2");
+	});
+
+	it("caps the embedded gauge at 10 cells and leaves the rest of the gap as border rule", () => {
+		const settings: StatusLineSettings = {
+			...base,
+			leftSegments: ["path", "context_pct"],
+			rightSegments: [],
+			contextLine: "embedded",
+		};
+		const gauge = (percent: number) => {
+			const context = { tokens: 210_000, window: 1_000_000, percent };
+			const row = borderRows(settings, { ...facts, context }, 120)[0]!;
+			expect(visibleWidth(row)).toBe(120);
+			return row.slice(row.indexOf("cwdxyz") + "cwdxyz".length).trim();
+		};
+		// Between them the labels never sit further left than the capped readout.
+		expect(gauge(21)).toMatch(/^─+21%─*[^─]?─*1M─$/);
+		expect(gauge(21).indexOf("21%")).toBeGreaterThanOrEqual(gauge(21).length - 10);
+	});
+
 	it("frames the second line inside the box and leaves the other shapes alone", () => {
 		const status = {
 			top: () => ({ content: "line one", width: 8, overflow: "line two" }),
