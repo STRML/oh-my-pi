@@ -20,6 +20,7 @@ import { isRecord } from "@oh-my-pi/pi-utils";
 import { ToolError } from "../tools/tool-errors";
 import type { ToolSession } from "../tools";
 import { shellQuote } from "../tools/bash-worktree-rewrite";
+import { ToolError } from "../tools/tool-errors";
 import { withBridgeTimeoutPause } from "./bridge-timeout";
 import type { JsStatusEvent } from "./js/shared/types";
 

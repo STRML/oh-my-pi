@@ -176,7 +176,7 @@ it("checks reviewed commands locally when an ACP terminal is available", async (
 	expect(createTerminal).not.toHaveBeenCalled();
 });
 
-it("keeps snapshot and export baselines across an executor timeout and core rebuild", async () => {
+it("keeps the shell and its snapshot and export baselines across an executor timeout", async () => {
 	const snapshot = path.join(cwd, "snapshot.sh");
 	await Bun.write(snapshot, "export REVIEW_BASE=original\n");
 	vi.spyOn(Settings.prototype, "getShellConfig").mockReturnValue({
@@ -192,9 +192,10 @@ it("keeps snapshot and export baselines across an executor timeout and core rebu
 	expect(interrupted.timedOut).toBe(true);
 	await Bun.write(snapshot, "export REVIEW_BASE=edited\n");
 	await executor.executeBash(":", { sessionKey: cwd, cwd });
-	const rebuilt = await executor.inspectShellSession(cwd, []);
-	expect(rebuilt?.snapshotChanged).toBe(true);
-	expect(rebuilt?.exportsChanged).toContain("REVIEW_BASE");
+	// The cancelled shell wound down by itself, so it was kept and sourced nothing new.
+	const kept = await executor.inspectShellSession(cwd, []);
+	expect(kept?.snapshotChanged).toBe(false);
+	expect(kept?.exportsChanged).not.toContain("REVIEW_BASE");
 });
 
 it("inspects existing sessions without generating a snapshot for a missing session", async () => {
@@ -260,8 +261,18 @@ it("keeps a session uninspectable after an unexpected backend failure until it i
 it("fails closed after abandoning an unresponsive shell at the cleanup deadline", async () => {
 	await executor.executeBash(":", { sessionKey: cwd, cwd });
 	const realSetTimeout = globalThis.setTimeout;
-	vi.spyOn(globalThis, "setTimeout").mockImplementation(((handler: () => void, ms?: number, ...args: unknown[]) =>
-		realSetTimeout(handler, ms === 6_000 || ms === 30_000 ? 5 : ms, ...args)) as typeof setTimeout);
+	const realNow = performance.now.bind(performance);
+	// The watchdog re-checks the clock when its timer fires, so a shortened wait moves the clock too.
+	let skippedMs = 0;
+	vi.spyOn(performance, "now").mockImplementation(() => realNow() + skippedMs);
+	vi.spyOn(globalThis, "setTimeout").mockImplementation(((handler: () => void, ms?: number, ...args: unknown[]) => {
+		if (ms !== 6_000 && ms !== 30_000) return realSetTimeout(handler, ms, ...args);
+		const skip = () => {
+			skippedMs += ms;
+			handler();
+		};
+		return realSetTimeout(skip, 5);
+	}) as typeof setTimeout);
 	const hanging = Promise.withResolvers<ShellRunResult>();
 	vi.spyOn(Shell.prototype, "run").mockImplementationOnce(() => hanging.promise);
 	const interrupted = await executor.executeBash(":", { sessionKey: cwd, cwd, timeout: 1 });
