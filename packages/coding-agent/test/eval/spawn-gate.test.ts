@@ -134,7 +134,7 @@ async function runPreludeIn(interpreter: string, code: string, epoch: number): P
 	const script = path.join(tempDir.path(), `prelude-${markerSeq++}.py`);
 	const prelude = PYTHON_PRELUDE.replace(
 		"from __future__ import annotations",
-		"from __future__ import annotations\n__omp_emit_status = __omp_emit_image = lambda *args, **kwargs: None",
+		"from __future__ import annotations\n__omp_emit_status = __omp_emit_image = __omp_register_sync_helpers = lambda *args, **kwargs: None",
 	);
 	await Bun.write(script, `${prelude}\n${code}\n`);
 	const proc = Bun.spawn([interpreter, script], {
@@ -598,7 +598,7 @@ describe.skipIf(!python || !posix)("python kernel spawn gate", () => {
 			const script = path.join(tempDir.path(), "bash-func.py");
 			const prelude = PYTHON_PRELUDE.replace(
 				"from __future__ import annotations",
-				"from __future__ import annotations\n__omp_emit_status = __omp_emit_image = lambda *args, **kwargs: None\n__omp_run_id__ = 'bash-func-run'",
+				"from __future__ import annotations\n__omp_emit_status = __omp_emit_image = __omp_register_sync_helpers = lambda *args, **kwargs: None\n__omp_run_id__ = 'bash-func-run'",
 			);
 			await Bun.write(
 				script,
@@ -713,7 +713,7 @@ describe.skipIf(!python || !posix)("python kernel spawn gate", () => {
 		const script = path.join(tempDir.path(), "moved-extension.py");
 		const prelude = PYTHON_PRELUDE.replace(
 			"from __future__ import annotations",
-			"from __future__ import annotations\n__omp_emit_status = __omp_emit_image = lambda *args, **kwargs: None",
+			"from __future__ import annotations\n__omp_emit_status = __omp_emit_image = __omp_register_sync_helpers = lambda *args, **kwargs: None",
 		);
 		await Bun.write(
 			script,
@@ -804,7 +804,7 @@ describe.skipIf(!python || !posix)("python kernel spawn gate", () => {
 		const script = path.join(tempDir.path(), "moved-root.py");
 		const prelude = PYTHON_PRELUDE.replace(
 			"from __future__ import annotations",
-			"from __future__ import annotations\n__omp_emit_status = __omp_emit_image = lambda *args, **kwargs: None",
+			"from __future__ import annotations\n__omp_emit_status = __omp_emit_image = __omp_register_sync_helpers = lambda *args, **kwargs: None",
 		);
 		await Bun.write(
 			script,
