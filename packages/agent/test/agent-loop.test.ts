@@ -2796,9 +2796,10 @@ describe("agentLoopContinue with AgentMessage", () => {
 
 	it("keeps a hook-only arg out of the assistant message and still executes with it", async () => {
 		const executed: Array<{ value: string; token?: string }> = [];
-		const tokenTool = tool({
+		const tokenSchema = type({ value: "string", "token?": "string" });
+		const tokenTool = tool<typeof tokenSchema>({
 			name: "echo",
-			parameters: type({ value: "string", "token?": "string" }),
+			parameters: tokenSchema,
 			hookOnlyArgs: ["token"],
 			async execute(_toolCallId, { value, token }) {
 				executed.push({ value, token });
