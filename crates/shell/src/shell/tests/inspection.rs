@@ -148,7 +148,15 @@ async fn reviewed_runs_refuse_live_background_jobs_before_file_checks_or_executi
 		assert!(outputs.iter().all(String::is_empty), "{outputs:?}");
 		assert!(!root.path().join("marker").exists());
 		// A completed job's retained status must not block future reviewed runs.
-		let report = shell.inspect(Vec::new()).await.unwrap();
+		// A detached nohup job stays listed until its process family is reaped.
+		let mut report = shell.inspect(Vec::new()).await.unwrap();
+		for _ in 0..100 {
+			if !report.hooks.contains(&"jobs:live".to_string()) {
+				break;
+			}
+			time::sleep(Duration::from_millis(50)).await;
+			report = shell.inspect(Vec::new()).await.unwrap();
+		}
 		assert!(!report.hooks.contains(&"jobs:live".to_string()), "{background}: {:?}", report.hooks);
 		let state = report.fingerprint;
 		let (result, _) =
