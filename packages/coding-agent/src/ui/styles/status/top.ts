@@ -73,6 +73,9 @@ function bgSgr(theme: Theme, key: string): string {
 /** Live-work badges the bar adds in front of the configured right segments. */
 const BADGES = new Set(["subagent-badge", "jobs"]);
 
+/** Cells the gauge takes of the gap: a readout, the rest stays border rule (grown when its labels need more). */
+const GAUGE_CELLS = 10;
+
 const isContext = (node: UiNode) => node.key() === "context_pct" || node.key() === "context_total";
 
 function embeddedPercent(percent: number): string {
@@ -87,18 +90,23 @@ function windowLabelOf(context: StatusContext): string {
 /** Cells the embedded gauge needs for its labels (the window label alone while usage is unknown). */
 function embeddedWidth(context: StatusContext): number {
 	const { percent } = context;
-	return (percent === null ? 0 : embeddedPercent(percent).length + 2) + windowLabelOf(context).length + 2;
+	return (
+		(percent === null ? 0 : embeddedPercent(percent).length + (percent > 100 ? 2 : 3)) +
+		windowLabelOf(context).length +
+		2
+	);
 }
 
-/** The gauge rule of `width` cells between the groups. */
-function gauge(look: StatusTopLook, width: number, embedded: boolean, cx: PaintContext): string {
+/** The gauge rule of `gap` cells between the groups, drawn in its rightmost cells. */
+function gauge(look: StatusTopLook, gap: number, embedded: boolean, cx: PaintContext): string {
 	const { theme } = cx;
 	const accentHex = look.accent ? sessionAccentHex(theme, look.accent) : undefined;
 	const lit = accentHex ? fgSgr(accentHex, theme.depth) : theme.fgSgr("borderAccent");
 	const rule = theme.symbols.box.horizontal;
 	const mode = look.contextLine ?? "embedded";
 	const { percent, window } = look.context;
-	if (mode === "off" || (percent === null && window <= 0)) return `${BG_DEFAULT}${lit}${rule.repeat(width)}\x1b[39m`;
+	if (mode === "off" || (percent === null && window <= 0)) return `${BG_DEFAULT}${lit}${rule.repeat(gap)}\x1b[39m`;
+	const width = Math.min(gap, Math.max(GAUGE_CELLS, embedded ? embeddedWidth(look.context) : 0));
 
 	const clamped = percent === null ? 0 : Math.min(100, Math.max(0, percent));
 	const overflow = percent !== null && percent > 100;
@@ -152,7 +160,7 @@ function gauge(look: StatusTopLook, width: number, embedded: boolean, cx: PaintC
 	const unused = theme.fgSgr("border");
 	const percentEnd = percentStart >= 0 ? percentStart + percentLabel.length : -1;
 	const windowEnd = windowStart >= 0 ? windowStart + windowLabel.length : -1;
-	let out = BG_DEFAULT;
+	let out = gap > width ? `${unused}${rule.repeat(gap - width)}${BG_DEFAULT}` : BG_DEFAULT;
 	let active = "";
 	let i = 0;
 	while (i < width) {
@@ -221,6 +229,7 @@ function paintTop(node: UiNode, cx: PaintContext): Block {
 	const fit = fitStatus(cx, segs, {
 		separatorWidth: visibleWidth(sep.left),
 		groups: chip ? "right" : "both",
+		...(look.attachment === "top-border" ? { shrinkLast: "left" as const } : {}),
 		groupExtra: {
 			left: (caps ? visibleWidth(caps.right) : 0) + visibleWidth(bandCap),
 			right: caps ? visibleWidth(caps.left) : 0,

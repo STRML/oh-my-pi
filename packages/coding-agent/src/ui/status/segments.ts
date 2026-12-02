@@ -15,7 +15,7 @@ import { sanitizeStatusText } from "../../modes/view-model/chrome/shared";
 import { truncateToWidth } from "../../utils/text-width";
 import type { SessionSpend } from "../../session/session-entries";
 import { sessionSpend, spendSinceFork } from "../../session/session-spend";
-import type { StatusFacts } from "./facts";
+import type { StatusFacts, StatusQuota } from "./facts";
 import {
 	billingSummary,
 	clampStart,
@@ -476,8 +476,24 @@ export function spendTotals(facts: SegInput["facts"]): { paid: number; subscript
 	return totals;
 }
 
-/** The advisors' reported quota windows, one span group each. */
+/** Short tag of a provider in the advisor quota groups (`anthropic-work` → `work`). */
+function advisorProviderLabel(provider: string): string {
+	if (provider === "openai-codex") return "codex";
+	if (provider === "anthropic") return "claude";
+	return provider.replace(/^(?:anthropic|openai)-/, "");
+}
+
+/** The advisors' reported quota windows, one span group each, labelled when the roster spans providers. */
 function advisorWindows(usage: SegInput["facts"]["advisorUsage"]): TspSpan[][] {
+	const providers = usage?.providers ?? [];
+	if (providers.length < 2) return quotaWindows(usage);
+	return providers.flatMap(provider => {
+		const [first, ...rest] = quotaWindows(provider);
+		return first ? [[span(`${advisorProviderLabel(provider.provider)} `, "muted"), ...first], ...rest] : [];
+	});
+}
+
+function quotaWindows(usage: Pick<StatusQuota, "fiveHour" | "sevenDay"> | undefined): TspSpan[][] {
 	const groups: TspSpan[][] = [];
 	if (usage?.fiveHour) groups.push(quotaWindow("5h", usage.fiveHour.percent, usage.fiveHour.resetMinutes, "m"));
 	if (usage?.sevenDay) groups.push(quotaWindow("7d", usage.sevenDay.percent, usage.sevenDay.resetHours, "h"));

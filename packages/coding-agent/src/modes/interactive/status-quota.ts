@@ -9,7 +9,7 @@
  */
 import { RETRY_AFTER_WINDOW_ID, type UsageReport, usageSubscriptionPlan } from "@oh-my-pi/pi-ai";
 import { summarizeUsageResetCredits } from "../../session/usage-display";
-import type { StatusAdvisorUsage, StatusQuota } from "../../ui/status/facts";
+import type { StatusAdvisorProviderUsage, StatusAdvisorUsage, StatusQuota } from "../../ui/status/facts";
 import type { CodexResetUsageSnapshot } from "../view-model/overlays/codex-reset-fireworks";
 import type { StatusAccountIdentity, StatusLineHost } from "../view-model/status-line/host";
 
@@ -257,13 +257,35 @@ export function advisorUsageFromReports(
 	host: Pick<StatusLineHost, "limitMatchesActiveAccount">,
 	now: number,
 ): StatusAdvisorUsage | undefined {
-	if (!Array.isArray(reports) || accounts.length === 0) return undefined;
+	if (!Array.isArray(reports)) return undefined;
 	const identities = new Map(accounts.map(account => [account.provider, account.identity]));
+	const providers: StatusAdvisorProviderUsage[] = [];
+	for (const [provider, identity] of identities) {
+		const own = reports.filter(report => isUsageReport(report) && report.provider === provider);
+		const windows = advisorWindows(own, identity, host, now);
+		if (windows) providers.push({ provider, ...windows });
+	}
+	if (providers.length === 0) return undefined;
+	const worst = <K extends "fiveHour" | "sevenDay">(key: K): StatusAdvisorUsage[K] =>
+		providers.reduce<StatusAdvisorUsage[K]>(
+			(max, { [key]: window }) => (window && (!max || window.percent > max.percent) ? window : max),
+			undefined,
+		);
+	const fiveHour = worst("fiveHour");
+	const sevenDay = worst("sevenDay");
+	return { ...(fiveHour ? { fiveHour } : {}), ...(sevenDay ? { sevenDay } : {}), providers };
+}
+
+/** One provider's worst 5h/7d windows on `identity`, untiered ones preferred; undefined when it reports none. */
+function advisorWindows(
+	reports: readonly UsageReport[],
+	identity: StatusAccountIdentity | undefined,
+	host: Pick<StatusLineHost, "limitMatchesActiveAccount">,
+	now: number,
+): Pick<StatusQuota, "fiveHour" | "sevenDay"> | undefined {
 	const windows: Record<"5h" | "7d", WindowCandidate[]> = { "5h": [], "7d": [] };
 	const untiered: Record<"5h" | "7d", WindowCandidate[]> = { "5h": [], "7d": [] };
 	for (const report of reports) {
-		if (!isUsageReport(report) || !identities.has(report.provider)) continue;
-		const identity = identities.get(report.provider);
 		for (const limit of report.limits) {
 			if (!limit?.scope || !limit.amount) continue;
 			if (identity && !host.limitMatchesActiveAccount(report, limit, identity)) continue;

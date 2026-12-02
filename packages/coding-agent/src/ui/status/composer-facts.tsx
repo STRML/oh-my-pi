@@ -268,6 +268,7 @@ export function composerFacts(props: {
 				key="context"
 				role="omp.composer.context"
 				style="bar"
+				max={{ w: "10ch" }}
 				value={() => meter().value}
 				thresholds={() => meter().thresholds}
 				parts={() => meter().parts}
