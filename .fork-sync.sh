@@ -3,7 +3,7 @@
 UPSTREAM_REPO="can1357/oh-my-pi"
 AUTHOR="STRML"
 # Other people's open PRs we also layer onto fork main. Drop a number once it merges.
-EXTRA_PRS=(16726)
+EXTRA_PRS=()
 PR_UPDATE="rebase"
 
 # Two PRs adding entries to one Unreleased section always conflict; re-add ours on top of upstream's.
