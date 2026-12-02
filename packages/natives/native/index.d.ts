@@ -5304,6 +5304,12 @@ export interface ShellExecuteOptions {
   filesystem?: ShellFilesystem
 }
 
+/** A file whose bytes were reviewed by the caller. */
+export interface ShellExpectedFile {
+  path: string
+  sha256: string
+}
+
 /** One host text file a command changed, as `onFileChange` receives it. */
 export interface ShellFileChange {
   /** Absolute host path. */
@@ -5315,12 +5321,6 @@ export interface ShellFileChange {
   before?: Buffer
   /** Content once the command was done; absent when it removed the file. */
   after?: Buffer
-}
-
-/** A file whose bytes were reviewed by the caller. */
-export interface ShellExpectedFile {
-  path: string
-  sha256: string
 }
 
 /** Host filesystem injected into shell sessions. */
