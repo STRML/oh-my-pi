@@ -141,6 +141,16 @@ describe("advisor usage in the cost segment", () => {
 		for (const part of ["$", "90%"]) expect(content).not.toContain(part);
 	});
 
+	it("labels each provider's windows when the advisor roster spans two subscriptions", () => {
+		const roster = [
+			{ provider: "anthropic-sigint", limits: [lim("7d", 0.13, {}, reset(132 * HOUR))] },
+			{ provider: "openai-codex", limits: [lim("7d", 0.93, {}, reset(24 * HOUR))] },
+		];
+		const content = advisorCostText(roster, ["anthropic-sigint", "openai-codex"], 250.86);
+		for (const part of ["sigint 7d 13% (5d 12h)", "codex 7d 93% (1d)", "(adv)"]) expect(content).toContain(part);
+		expect(content).not.toContain("$");
+	});
+
 	it("falls back to the dollar amount for advisors with no quota endpoint", () => {
 		expect(advisorCostText([], ["openai"], 42.5)).toContain("$42.50 (adv)");
 	});

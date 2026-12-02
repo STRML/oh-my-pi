@@ -96,7 +96,15 @@ export interface StatusQuota {
 }
 
 /** Provider-reported subscription windows of the advisors' own accounts. */
-export type StatusAdvisorUsage = Pick<StatusQuota, "fiveHour" | "sevenDay">;
+export interface StatusAdvisorUsage extends Pick<StatusQuota, "fiveHour" | "sevenDay"> {
+	/** The windows of each advisor provider that reports any, in roster order. */
+	readonly providers?: readonly StatusAdvisorProviderUsage[];
+}
+
+/** Quota windows of one advisor provider; a roster can span two subscriptions. */
+export interface StatusAdvisorProviderUsage extends Pick<StatusQuota, "fiveHour" | "sevenDay"> {
+	readonly provider: string;
+}
 
 /** Advisor roster summary (the eye after the model name). */
 export interface StatusAdvisor {

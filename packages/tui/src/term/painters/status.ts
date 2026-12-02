@@ -81,6 +81,8 @@ export interface StatusFitOptions {
 	readonly separatorWidth: number;
 	/** Groups to keep (default both). */
 	readonly groups?: StatusGroups;
+	/** The side whose elastic segments shrink only once nothing else on it is left to drop. */
+	readonly shrinkLast?: "left" | "right";
 	/** Cells a non-empty group takes besides its segments, separators and edge spaces (end caps). */
 	readonly groupExtra?: { readonly left: number; readonly right: number };
 	/**
@@ -154,7 +156,8 @@ export function fitStatus(cx: PaintContext, segs: readonly UiNode[], options: St
 			if (slot.min === undefined || slot.width <= slot.min) continue;
 			if (!elastic || yieldsBefore(slot, elastic)) elastic = slot;
 		}
-		if (elastic?.min !== undefined) {
+		const shrinks = victim.side !== options.shrinkLast || victim === elastic;
+		if (shrinks && elastic?.min !== undefined) {
 			const target = elastic.width - Math.min(elastic.width - elastic.min, total() - width);
 			const text = cx.paint(elastic.node, target).rows[0] ?? "";
 			const cut = visibleWidth(text);
