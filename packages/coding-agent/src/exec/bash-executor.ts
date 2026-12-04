@@ -5,6 +5,7 @@
  * execution.
  */
 import type { ImageContent } from "@oh-my-pi/pi-ai";
+import * as path from "node:path";
 import {
 	hasSeccompTracking,
 	type HeldProcess,
