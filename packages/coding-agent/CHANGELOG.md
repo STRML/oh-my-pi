@@ -18,6 +18,7 @@
 - MCP form elicitation labels an enum's choices with the `enumNames` a server pairs with its `enum` ("Allow once" instead of `ALLOW_ONCE`), and draws a server's Markdown `message` as emphasis and code instead of showing its `**` and backticks ([#21195](https://github.com/can1357/oh-my-pi/pull/21195) by [@akainth015](https://github.com/akainth015))
 - `/resume` rows show the `provider/model` of a session's last reply when it is available, and the search finds sessions by it ([#20513](https://github.com/can1357/oh-my-pi/pull/20513) by [@thekitaev](https://github.com/thekitaev))
 - Added `/reload-settings` (alias `/reload-config`) to reload settings and the model catalog, with a report of applied changes and config errors ([#9234](https://github.com/can1357/oh-my-pi/pull/9234) by [@STRML](https://github.com/STRML)).
+- Added `model.toolCallLoopGuard.compactAfter` (off by default): once the tool-call loop guard's redirect is ignored, the session compacts and then stops the turn if the model still repeats the same tool call ([#13955](https://github.com/can1357/oh-my-pi/pull/13955) by [@STRML](https://github.com/STRML))
 
 ### Fixed
 
