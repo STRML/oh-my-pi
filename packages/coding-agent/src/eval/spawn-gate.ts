@@ -17,7 +17,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import { ToolError } from "../tools/tool-errors";
 import type { ToolSession } from "../tools";
 import { shellQuote } from "../tools/bash-worktree-rewrite";
 import { ToolError } from "../tools/tool-errors";
