@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- `conflict://` writes to one file sent in the same message all land on disk; before, each reported its block resolved but only the last write stuck, and the lost blocks came back under new ids. A `conflict://` write that would leave the file unchanged now fails instead of reporting a resolve
 - Fixed a background job or subagent's status chip appearing inside longer words in replies (a job named `run` chipped "running"), and inside code, paths and links
 
 ## [19.4.4] - 2026-12-04
