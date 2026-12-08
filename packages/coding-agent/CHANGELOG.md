@@ -17,6 +17,7 @@
 - After `cd`, extension tools mounted as commands can take the shell directory in a parameter marked `"x-omp-path": "cwd"`, and mark remote paths `"x-omp-path": false` so the cwd guard does not reject them ([#22234](https://github.com/can1357/oh-my-pi/issues/22234)).
 - `omp size-bench` benchmarks every model at once by default instead of two at a time; `--par` still sets a cap.
 - Added `/reload-settings` (alias `/reload-config`) to reload settings and the model catalog, with a report of applied changes and config errors ([#9234](https://github.com/can1357/oh-my-pi/pull/9234) by [@STRML](https://github.com/STRML)).
+- Added `model.toolCallLoopGuard.compactAfter` (off by default): once the tool-call loop guard's redirect is ignored, the session compacts and then stops the turn if the model still repeats the same tool call ([#13955](https://github.com/can1357/oh-my-pi/pull/13955) by [@STRML](https://github.com/STRML))
 
 ### Fixed
 
