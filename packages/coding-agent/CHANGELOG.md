@@ -16,6 +16,7 @@
 - Mounted tool commands now accept `--help` alongside invocation arguments and space-separated boolean values such as `--comments false` ([#22234](https://github.com/can1357/oh-my-pi/issues/22234)).
 - After `cd`, extension tools mounted as commands can take the shell directory in a parameter marked `"x-omp-path": "cwd"`, and mark remote paths `"x-omp-path": false` so the cwd guard does not reject them ([#22234](https://github.com/can1357/oh-my-pi/issues/22234)).
 - `omp size-bench` benchmarks every model at once by default instead of two at a time; `--par` still sets a cap.
+- Added `/reload-settings` (alias `/reload-config`) to reload settings and the model catalog, with a report of applied changes and config errors ([#9234](https://github.com/can1357/oh-my-pi/pull/9234) by [@STRML](https://github.com/STRML)).
 
 ### Fixed
 
