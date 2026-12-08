@@ -104,7 +104,6 @@ test("the composer context meter is a 10-column readout", () => {
 			const { context } = composerFacts({
 				settings: () => ({ preset: "default" }),
 				facts: signal<StatusFacts>(corpusStatusFacts()),
-				click: action => ({ click: action }),
 			});
 			if (!isUiNode(context)) throw new Error("Expected the composer context node");
 			expect(describeTree(context, corpusEnvironment("dark"))).toMatchObject({ p: { max: { w: "10ch" } } });
