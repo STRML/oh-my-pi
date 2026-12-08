@@ -18,6 +18,7 @@
 - `omp size-bench` benchmarks every model at once by default instead of two at a time; `--par` still sets a cap.
 - Added `/reload-settings` (alias `/reload-config`) to reload settings and the model catalog, with a report of applied changes and config errors ([#9234](https://github.com/can1357/oh-my-pi/pull/9234) by [@STRML](https://github.com/STRML)).
 - Added `model.toolCallLoopGuard.compactAfter` (off by default): once the tool-call loop guard's redirect is ignored, the session compacts and then stops the turn if the model still repeats the same tool call ([#13955](https://github.com/can1357/oh-my-pi/pull/13955) by [@STRML](https://github.com/STRML))
+- `display.toolActivity: grouped` folds back-to-back tool calls into one row (`Ran 4 commands (+2 · bun check · bun test)`, or `5 tool calls (Read ×2 · Grep · Bash ×2)`) that names the running call and counts failures; Ctrl+O opens every call ([#21438](https://github.com/can1357/oh-my-pi/pull/21438) by [@STRML](https://github.com/STRML), based on [#16726](https://github.com/can1357/oh-my-pi/pull/16726) by [@Quentin-M](https://github.com/Quentin-M))
 
 ### Fixed
 
