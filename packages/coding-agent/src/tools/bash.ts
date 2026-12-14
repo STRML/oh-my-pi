@@ -2093,7 +2093,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		ctx?: AgentToolContext,
 	): Promise<AgentToolResult<BashToolDetails>> {
 		const shellState = reviewedShellState(rawShellState);
-		if (shellState && (pty === true || rawAsync === true || blankToUndefined(rawName) !== undefined)) {
+		if (shellState && (pty === true || blankToUndefined(rawName) !== undefined)) {
 			throw new ToolError("shellState requires a persistent foreground shell");
 		}
 		let command = rawCommand;
