@@ -15,7 +15,7 @@ let settings: Settings;
 
 beforeEach(async () => {
 	cwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-shell-review-"));
-	settings = Settings.isolated({ "bash.autoBackground.enabled": false, "bashInterceptor.enabled": false });
+	settings = Settings.isolated({ "bashInterceptor.enabled": false });
 	vi.spyOn(Settings, "init").mockResolvedValue(settings);
 });
 
@@ -34,6 +34,7 @@ function tool(overrides: Partial<ToolSession> = {}): BashTool {
 		getSessionId: () => cwd,
 		getSessionSpawns: () => "*",
 		settings,
+		timedPromotion: false,
 		...overrides,
 	};
 	return new BashTool(session);
@@ -49,7 +50,7 @@ it("does not report the host's initial cwd synchronization as an exported-variab
 	expect(report?.exportsChanged).toEqual([]);
 });
 
-it.each([{ pty: true }, { async: true }, { name: "reviewed-service" }])(
+it.each([{ pty: true }, { name: "reviewed-service" }])(
 	"refuses a reviewed command on a non-foreground route: %j",
 	async route => {
 		await expect(
