@@ -683,13 +683,24 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		signal?: AbortSignal,
 		context?: AgentToolContext,
 	): Promise<void> {
-		const gate = await withToolApprovalScope(() => this.#gate(toolCallId, params, signal, context));
-		// Nothing executes after a judge-only call, so any preflight state opened for it is released.
-		if (!gate.loopDispatchedToolCall) this.runner.cancelToolCallPreflight?.(toolCallId);
-		if (!Bun.deepEquals(gate.effectiveParams, params)) {
-			throw new Error(
-				`Tool "${this.tool.name}" input was revised by an extension; a judge-only call cannot run a different input.`,
+		let finishCard: ((status: "completed" | "failed") => void) | undefined;
+		let failed = true;
+		try {
+			const gate = await withToolApprovalScope(() =>
+				this.#gate(toolCallId, params, signal, context, finish => {
+					finishCard = finish;
+				}),
 			);
+			// Nothing executes after a judge-only call, so any preflight state opened for it is released.
+			if (!gate.loopDispatchedToolCall) this.runner.cancelToolCallPreflight?.(toolCallId);
+			if (!Bun.deepEquals(gate.effectiveParams, params)) {
+				throw new Error(
+					`Tool "${this.tool.name}" input was revised by an extension; a judge-only call cannot run a different input.`,
+				);
+			}
+			failed = false;
+		} finally {
+			finishCard?.(failed ? "failed" : "completed");
 		}
 	}
 
