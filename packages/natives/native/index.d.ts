@@ -5774,6 +5774,18 @@ export interface ShellFsStatFs {
   nameMax?: number | bigint
 }
 
+/** Non-executing inspection of an existing, idle persistent shell. */
+export interface ShellInspectReport {
+  fingerprint: string
+  resolution: Array<ShellResolution>
+  hooks: Array<string>
+  optionsChanged: Array<string>
+  exportsChanged: Array<string>
+  snapshotChanged: boolean
+  home?: string
+  path?: string
+}
+
 /** A unit settled or the line watermark of a watched stream changed. */
 export interface ShellJobEvent {
   token: number
@@ -5806,18 +5818,6 @@ export interface ShellJobInfo {
   detached: boolean
   /** ms since the UNIX epoch. */
   startedAt: number
-}
-
-/** Non-executing inspection of an existing, idle persistent shell. */
-export interface ShellInspectReport {
-  fingerprint: string
-  resolution: Array<ShellResolution>
-  hooks: Array<string>
-  optionsChanged: Array<string>
-  exportsChanged: Array<string>
-  snapshotChanged: boolean
-  home?: string
-  path?: string
 }
 
 /** Options for configuring a persistent shell session. */
