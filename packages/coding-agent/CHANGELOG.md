@@ -12,6 +12,7 @@
 - Sharpshooter consolidation keeps its queued decisions for the next cycle when the model returns only some of the memory files ([#12161](https://github.com/can1357/oh-my-pi/pull/12161) by [@STRML](https://github.com/STRML))
 - Memory search after `/move` answers for the project the session moved to ([#12161](https://github.com/can1357/oh-my-pi/pull/12161) by [@STRML](https://github.com/STRML))
 - `/move` no longer drops the first destination prompt or re-files the departed project's last prompt as a decision ([#12161](https://github.com/can1357/oh-my-pi/pull/12161) by [@STRML](https://github.com/STRML))
+- DeepSeek-V4.1 Flash on local/template chat-completions hosts now supports mid-session effort changes, `chillax`, and `minimizeEffort` side turns without invalidating the KV prefix cache, and `models.yml` accepts `compat.midTurnEffortFormat` ([#23358](https://github.com/can1357/oh-my-pi/pull/23358) by [@STRML](https://github.com/STRML)).
 
 ## [19.8.4] - 2026-12-19
 
