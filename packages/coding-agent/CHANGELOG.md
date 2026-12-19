@@ -7,6 +7,8 @@
 ### Changed
 
 - Pastes over the new `paste.autoFileThreshold` setting (2000 lines by default; 0 disables) now save straight to a `local://` file instead of opening the large-paste menu.
+- Agent Hub's `/` filter also matches each agent's task summary ([#23147](https://github.com/can1357/oh-my-pi/pull/23147) by [@Yahiro025](https://github.com/Yahiro025)).
+- Added `/reload-settings` (alias `/reload-config`) to reload settings and the model catalog, with a report of applied changes and config errors ([#9234](https://github.com/can1357/oh-my-pi/pull/9234) by [@STRML](https://github.com/STRML)).
 
 ### Fixed
 
