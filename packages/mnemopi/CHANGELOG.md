@@ -13,6 +13,9 @@
 ### Changed
 
 - Improved memory recall speed for multi-word queries that match many memories ([#23009](https://github.com/can1357/oh-my-pi/pull/23009) by [@itskaism](https://github.com/itskaism)).
+### Added
+
+- Added `mnemopi embed-serve` so omp sessions and other mnemopi processes automatically share one local embedding model over native IPC, with an in-process fallback when no server is running. ([#13785](https://github.com/can1357/oh-my-pi/pull/13785) by [@STRML](https://github.com/STRML))
 
 ## [19.5.1] - 2026-12-11
 
