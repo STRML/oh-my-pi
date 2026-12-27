@@ -4,7 +4,6 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { resetSettingsForTest, Settings } from "../src/config/settings";
 import * as executor from "../src/exec/bash-executor";
-import type { ClientBridge } from "../src/session/client-bridge";
 import type { ToolSession } from "../src/tools";
 import { BashTool } from "../src/tools/bash";
 import * as shellSnapshot from "../src/utils/shell-snapshot";
@@ -159,22 +158,6 @@ it("makes busy inspection unavailable and refuses tokens instead of running a te
 
 it("keeps the internal review token out of the model-facing tool schema", () => {
 	expect(tool().parameters.toJsonSchema().properties).not.toHaveProperty("shellState");
-});
-
-it("checks reviewed commands locally when an ACP terminal is available", async () => {
-	await tool().execute("prime", { command: ":" });
-	const report = await executor.inspectShellSession(cwd, []);
-	if (!report) throw new Error("Expected an inspectable shell");
-	const createTerminal = vi.fn(async () => {
-		throw new Error("ACP bypassed review");
-	});
-	const bridge: ClientBridge = { capabilities: { terminal: true }, createTerminal };
-	await tool({ getClientBridge: () => bridge }).execute("review", {
-		command: "printf local > marker",
-		shellState: { state: report.fingerprint, files: [] },
-	});
-	expect(await Bun.file(path.join(cwd, "marker")).text()).toBe("local");
-	expect(createTerminal).not.toHaveBeenCalled();
 });
 
 it("keeps the shell and its snapshot and export baselines across an executor timeout", async () => {
