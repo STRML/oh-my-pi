@@ -4599,10 +4599,16 @@ describe("AgentSession retry fallback", () => {
 				expected: "billing",
 			},
 			{ status: 400, message: "400 invalid_request_error: model_not_found: dead-model", expected: "permanent-400" },
+			{ status: 400, message: "400 x is not a valid model ID", expected: "permanent-400" },
 			{ status: 400, message: "400 Payload too large (1MB upload)", expected: "permanent-400" },
 			{
 				status: 402,
 				message: "402 This request would exceed your available credits given your current in-flight requests",
+				expected: undefined,
+			},
+			{
+				status: 402,
+				message: "402 in-flight requests (type=billing_error param=billing_not_configured)",
 				expected: undefined,
 			},
 			{
@@ -4612,17 +4618,26 @@ describe("AgentSession retry fallback", () => {
 				api: "anthropic-messages" as Api,
 				expected: undefined,
 			},
+			{
+				status: 400,
+				message: "400 invalid_request_error: policy denied",
+				errorId: AIError.create(AIError.Flag.AccountPolicy),
+				expected: undefined,
+			},
 			{ status: 400, message: "400 invalid_request_error: prompt is too long", expected: undefined },
+			{ status: 429, message: "429 model_not_found: dead-model", expected: undefined },
+			{ status: 503, message: "503 invalid_request_error: model_not_found: dead-model", expected: undefined },
 			{ status: 429, message: "429 rate_limit_error retry-after-ms=1000", expected: undefined },
 			{ status: 503, message: "503 Service Unavailable", expected: undefined },
-		])("classifies ($status, $message) as $expected", ({ status, message, api, expected }) => {
-			expect(classifyQuarantineKind(status, message, api)).toBe(expected);
+		])("classifies ($status, $message) as $expected", ({ status, message, api, errorId, expected }) => {
+			expect(classifyQuarantineKind(status, message, api, errorId)).toBe(expected);
 		});
 
-		it("escalates billing and permanent-400 quarantine streaks and never shortens an active cooldown", () => {
+		it("escalates streaks, ignores NaN or shorter writes, and resets streaks on clear/refresh", async () => {
 			let now = Date.now();
 			vi.spyOn(Date, "now").mockImplementation(() => now);
 			expect(h.registry.quarantineSelector(MINI, "billing")).toBe(30 * MIN);
+			h.registry.suppressSelector(MINI, Number.NaN);
 			h.registry.suppressSelector(MINI, now + 1_000);
 			now += 20 * MIN;
 			expect(h.registry.isSelectorSuppressed(MINI)).toBe(true);
@@ -4634,17 +4649,28 @@ describe("AgentSession retry fallback", () => {
 			h.registry.clearSelectorQuarantineStreak(MINI);
 			now += 6 * HOUR;
 			expect(h.registry.quarantineSelector(MINI, "billing")).toBe(30 * MIN);
+			now += 30 * MIN;
+			expect(h.registry.quarantineSelector(MINI, "billing")).toBe(60 * MIN);
+			h.registry.clearSuppressedSelector(MINI);
+			expect(h.registry.isSelectorSuppressed(MINI)).toBe(false);
+			expect(h.registry.quarantineSelector(MINI, "billing")).toBe(30 * MIN);
+			await h.registry.refresh("offline");
+			expect(h.registry.isSelectorSuppressed(MINI)).toBe(false);
+			expect(h.registry.quarantineSelector(MINI, "billing")).toBe(30 * MIN);
+			await h.registry.refreshProvider("openai", "offline");
+			expect(h.registry.isSelectorSuppressed(MINI)).toBe(false);
+			expect(h.registry.quarantineSelector(MINI, "billing")).toBe(30 * MIN);
 			now += 25 * HOUR;
 			expect(h.registry.quarantineSelector(MINI, "permanent-400")).toBe(5 * MIN);
 			now += 5 * MIN;
 			expect(h.registry.quarantineSelector(MINI, "permanent-400")).toBe(30 * MIN);
 			now += 30 * MIN;
 			expect(h.registry.quarantineSelector(MINI, "permanent-400")).toBe(2 * HOUR);
-			h.registry.clearSuppressedSelector(MINI);
-			expect(h.registry.isSelectorSuppressed(MINI)).toBe(false);
+			h.registry.suppressSelector(GPT4O, Number.NaN);
+			expect(h.registry.isSelectorSuppressed(GPT4O)).toBe(false);
 		});
 
-		it("quarantines HTTP 402 even with a short retry-after-ms and skips it on subsequent turns", async () => {
+		it("quarantines HTTP 402 even when retry-after-ms fits under maxDelayMs and skips it next turn", async () => {
 			let now = Date.now();
 			vi.spyOn(Date, "now").mockImplementation(() => now);
 			mockSchedulerWaitWithClock();
@@ -4653,10 +4679,10 @@ describe("AgentSession retry fallback", () => {
 				model: SONNET,
 				chains: { [SONNET]: [MINI, GPT4O] },
 				roles: {},
-				settings: { "retry.maxRetries": 1, "retry.baseDelayMs": 1 },
+				settings: { "retry.maxRetries": 1, "retry.baseDelayMs": 1, "retry.maxDelayMs": 500 },
 				respond: {
 					[SONNET]: { throw: "503 Service Unavailable" },
-					[MINI]: { throw: "402 Insufficient Balance retry-after-ms=1000" },
+					[MINI]: { throw: "402 Insufficient Balance retry-after-ms=50" },
 				},
 			});
 			await turn(first.session, "hit 402 fallback");
@@ -4669,7 +4695,7 @@ describe("AgentSession retry fallback", () => {
 				model: SONNET,
 				chains: { [SONNET]: [MINI, GPT4O] },
 				roles: {},
-				settings: { "retry.maxRetries": 1, "retry.baseDelayMs": 1 },
+				settings: { "retry.maxRetries": 1, "retry.baseDelayMs": 1, "retry.maxDelayMs": 500 },
 				respond: { [SONNET]: { throw: "503 Service Unavailable" } },
 			});
 			await turn(second.session, "skip quarantined 402 model");
@@ -4710,11 +4736,56 @@ describe("AgentSession retry fallback", () => {
 			expect(h.registry.isSelectorSuppressed(GPT4O)).toBe(false);
 		});
 
-		it("allows the last fallback when all alternatives are in cooldown and stops cleanly if it also fails", async () => {
+		it("retries a healthy primary on transient 503 when all fallbacks are in cooldown", async () => {
+			const now = Date.now();
+			vi.spyOn(Date, "now").mockImplementation(() => now);
+			mockSchedulerWaitWithClock();
+			h.registry.suppressSelector(MINI, now + HOUR);
+			h.registry.suppressSelector(GPT4O, now + HOUR);
+			const run = h.fallback({
+				model: SONNET,
+				chains: { [SONNET]: [MINI, GPT4O] },
+				roles: {},
+				settings: { "retry.maxRetries": 2, "retry.baseDelayMs": 1 },
+				respond: { [SONNET]: [{ throw: "503 Service Unavailable" }, { content: ["recovered"] }] },
+			});
+			await turn(run.session, "retry primary before quarantined fallback");
+			expect(run.requested).toEqual([SONNET, SONNET]);
+			expect(lastAssistant(run.session).stopReason).toBe("stop");
+		});
+
+		it("tracks last-fallback guard per chain when a sibling chain has an unusable unsuppressed entry", async () => {
 			const now = Date.now();
 			vi.spyOn(Date, "now").mockImplementation(() => now);
 			mockSchedulerWaitWithClock();
 			vi.spyOn(h.registry.authStorage.limits, "markReached").mockResolvedValue({ switched: false });
+			const getApiKey = h.registry.getApiKey.bind(h.registry);
+			vi.spyOn(h.registry, "getApiKey").mockImplementation((model, ...rest) =>
+				model.provider === "google" ? Promise.resolve(undefined) : getApiKey(model, ...rest),
+			);
+			h.registry.suppressSelector(HAIKU, now + HOUR);
+			const run = h.fallback({
+				model: SONNET,
+				chains: { [SONNET]: [MINI, HAIKU], [MINI]: [FLASH] },
+				roles: {},
+				settings: { "retry.maxRetries": 1, "retry.baseDelayMs": 1 },
+				respond: {
+					[SONNET]: { throw: "402 Insufficient Balance" },
+					[MINI]: { throw: "402 Insufficient Balance" },
+				},
+			});
+			await turn(run.session, "fall through sibling unusable candidate to guarded last fallback");
+			expect(run.requested).toEqual([SONNET, MINI, HAIKU]);
+			expect(lastAssistant(run.session).stopReason).toBe("stop");
+			expect(h.registry.isSelectorSuppressed(HAIKU)).toBe(false);
+		});
+
+		it("allows the last fallback when all alternatives are in cooldown, clears it on success, and stops cleanly if it also fails", async () => {
+			const now = Date.now();
+			vi.spyOn(Date, "now").mockImplementation(() => now);
+			mockSchedulerWaitWithClock();
+			vi.spyOn(h.registry.authStorage.limits, "markReached").mockResolvedValue({ switched: false });
+			h.registry.quarantineSelector(GPT4O, "billing");
 			h.registry.suppressSelector(MINI, now + HOUR);
 			h.registry.suppressSelector(GPT4O, now + HOUR);
 
@@ -4728,9 +4799,10 @@ describe("AgentSession retry fallback", () => {
 			await turn(recovered.session, "recover via last fallback");
 			expect(recovered.requested).toEqual([SONNET, GPT4O]);
 			expect(lastAssistant(recovered.session).stopReason).toBe("stop");
+			expect(h.registry.isSelectorSuppressed(GPT4O)).toBe(false);
+			expect(h.registry.isSelectorSuppressed(MINI)).toBe(true);
+			expect(h.registry.quarantineSelector(GPT4O, "billing")).toBe(30 * MIN);
 
-			h.registry.suppressSelector(MINI, now + HOUR);
-			h.registry.suppressSelector(GPT4O, now + HOUR);
 			const exhausted = h.fallback({
 				model: SONNET,
 				chains: { [SONNET]: [MINI, GPT4O] },

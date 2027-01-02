@@ -1195,7 +1195,7 @@ function rejectionOf(error: unknown, model: Model): { reason: string; cooldownMs
 }
 
 /** Wording a route uses for a model it does not serve at all, as opposed to one request it refuses. */
-const MODEL_NOT_SERVED_PATTERN =
+export const MODEL_NOT_SERVED_PATTERN =
 	/\bis not a (?:valid |supported )?model\b|\bmodel\b[^\n]{0,80}?\bnot found\b|\bdoes not exist\b|\b(?:unknown|invalid|unsupported) model\b|\bno such model\b|\bmodel_not_found\b/i;
 
 /**

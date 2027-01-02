@@ -6527,6 +6527,7 @@ export class ModelRegistry {
 	 * Never shortens an active longer suppression.
 	 */
 	suppressSelector(selector: string, untilMs: number): void {
+		if (Number.isNaN(untilMs)) return;
 		const normalizedSelector = this.#normalizeSuppressedSelector(selector);
 		const now = Date.now();
 		const existing = this.#suppressedSelectors.get(normalizedSelector);

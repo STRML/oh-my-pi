@@ -6,7 +6,6 @@ import type { Model, ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import {
 	expandDefaultRetryFallbackChains,
-	filterSuppressedRetryFallbackCandidates,
 	findRetryFallbackCandidates,
 	type RetryFallbackResolutionContext,
 	parseRetryFallbackSelector,
@@ -408,34 +407,5 @@ describe("retry fallback kind-role validation", () => {
 		);
 		expect(warnings).toEqual([]);
 		expect(fullCatalogReads).toBe(1);
-	});
-});
-
-describe("filterSuppressedRetryFallbackCandidates", () => {
-	const candidate = (raw: string) => parseRetryFallbackSelector(raw)!;
-
-	it("returns empty for an empty chain", () => {
-		expect(filterSuppressedRetryFallbackCandidates([], () => true)).toEqual({
-			candidates: [],
-			allSuppressedFallback: false,
-		});
-	});
-
-	it("skips suppressed entries when another candidate is available", () => {
-		const a = candidate("openai/gpt-4o-mini");
-		const b = candidate("google/gemini-3.5-flash");
-		expect(filterSuppressedRetryFallbackCandidates([a, b], sel => sel.raw === a.raw)).toEqual({
-			candidates: [b],
-			allSuppressedFallback: false,
-		});
-	});
-
-	it("preserves the last entry when every candidate is in cooldown", () => {
-		const a = candidate("openai/gpt-4o-mini");
-		const b = candidate("google/gemini-3.5-flash");
-		expect(filterSuppressedRetryFallbackCandidates([a, b], () => true)).toEqual({
-			candidates: [b],
-			allSuppressedFallback: true,
-		});
 	});
 });

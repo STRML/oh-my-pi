@@ -444,7 +444,7 @@ const STATUS_402_QUOTA_PATTERN =
 
 // Machine fields survive provider parsing even when the human detail is generic.
 const BILLING_ERROR_CODE_PATTERN = /^billing_(?:error|not_configured)$/i;
-const BILLING_ERROR_FIELD_PATTERN = /\b(?:type|code|param)=billing_(?:error|not_configured)(?=[\s)]|$)/i;
+export const BILLING_ERROR_FIELD_PATTERN = /\b(?:type|code|param)=billing_(?:error|not_configured)(?=[\s)]|$)/i;
 
 export function is402BillingCapBody(message: string | undefined): boolean {
 	if (message === undefined || isOpaqueStatusBody(message)) return true;
@@ -475,7 +475,7 @@ const OUT_OF_CREDIT_PATTERN = /\bout of credit|\badd (?:more )?credit|\btop ?up\
 // current in-flight requests. Retry after in-flight requests settle, or add
 // credits." The balance is reserved by the account's own running requests and
 // frees as they finish, so the stated `retry-after-ms` window can clear it.
-const IN_FLIGHT_CREDIT_RESERVATION_PATTERN = /\bin-flight requests\b/i;
+export const IN_FLIGHT_CREDIT_RESERVATION_PATTERN = /\bin-flight requests\b/i;
 
 /**
  * Whether a usage-limit failure is a *billing* cap rather than a window that
