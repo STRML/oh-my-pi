@@ -730,6 +730,7 @@ export class ModelRegistry {
 	#providerDiscoveryStates: Map<string, ProviderDiscoveryState> = new Map();
 	#cacheDbPath?: string;
 	#suppressedSelectors: Map<string, number> = new Map();
+	#selectorQuarantineStreaks: Map<string, { count: number; lastFailureAt: number }> = new Map();
 	#backgroundRefresh?: Promise<void>;
 	/** When the last catalog refresh that may reach the network started; undefined until one runs. */
 	#lastOnlineRefreshAt?: number;
@@ -1328,7 +1329,10 @@ export class ModelRegistry {
 		// network for catalogs" — the unscoped model hub opens with that strategy
 		// as a background reconcile, and must not spawn `!command` helpers.
 		this.#reloadStaticModelsForRefresh(options);
-		if (!options?.keepSuppressedSelectors) this.#suppressedSelectors.clear();
+		if (!options?.keepSuppressedSelectors) {
+			this.#suppressedSelectors.clear();
+			this.#selectorQuarantineStreaks.clear();
+		}
 		if (strategy !== "offline") this.#lastOnlineRefreshAt = Date.now();
 		const probes = strategy === "offline" ? undefined : this.#probeEndpointTypes();
 		await this.#refreshRuntimeDiscoveries(
@@ -1748,6 +1752,11 @@ export class ModelRegistry {
 		for (const selector of this.#suppressedSelectors.keys()) {
 			if (selector.startsWith(`${providerId}/`)) {
 				this.#suppressedSelectors.delete(selector);
+			}
+		}
+		for (const selector of this.#selectorQuarantineStreaks.keys()) {
+			if (selector.startsWith(`${providerId}/`)) {
+				this.#selectorQuarantineStreaks.delete(selector);
 			}
 		}
 		await this.#refreshRuntimeDiscoveries(
@@ -6509,24 +6518,52 @@ export class ModelRegistry {
 		}
 	}
 
-	/**
-	 * Suppress a specific model selector (e.g., "provider/id") until a specific timestamp.
-	 */
-	suppressSelector(selector: string, untilMs: number): void {
-		this.#suppressedSelectors.set(
-			normalizeSuppressedSelector(selector, (provider, id) => this.find(provider, id) !== undefined),
-			untilMs,
-		);
+	#normalizeSuppressedSelector(selector: string): string {
+		return normalizeSuppressedSelector(selector, (provider, id) => this.find(provider, id) !== undefined);
 	}
 
 	/**
-	 * Check if a model selector is currently suppressed due to rate limits.
+	 * Suppress a specific model selector (e.g., "provider/id") until a specific timestamp.
+	 * Never shortens an active longer suppression.
+	 */
+	suppressSelector(selector: string, untilMs: number): void {
+		const normalizedSelector = this.#normalizeSuppressedSelector(selector);
+		const now = Date.now();
+		const existing = this.#suppressedSelectors.get(normalizedSelector);
+		if (existing !== undefined && existing > now && existing >= untilMs) return;
+		if (untilMs <= now) {
+			this.#suppressedSelectors.delete(normalizedSelector);
+			return;
+		}
+		this.#suppressedSelectors.set(normalizedSelector, untilMs);
+	}
+
+	/**
+	 * Escalate and record a quarantine cooldown for repeated billing (402) or
+	 * permanent 400 rejections, returning the applied cooldown in milliseconds.
+	 */
+	quarantineSelector(selector: string, kind: SelectorQuarantineKind): number {
+		const normalizedSelector = this.#normalizeSuppressedSelector(selector);
+		const now = Date.now();
+		const previous = this.#selectorQuarantineStreaks.get(normalizedSelector);
+		const count = previous && now - previous.lastFailureAt <= QUARANTINE_STREAK_RESET_MS ? previous.count + 1 : 1;
+		this.#selectorQuarantineStreaks.set(normalizedSelector, { count, lastFailureAt: now });
+		const schedule = QUARANTINE_COOLDOWN_MS[kind];
+		const cooldownMs = schedule[Math.min(count - 1, schedule.length - 1)];
+		this.suppressSelector(normalizedSelector, now + cooldownMs);
+		return cooldownMs;
+	}
+
+	/** Clear the repeated-failure quarantine streak after a selector serves a turn. */
+	clearSelectorQuarantineStreak(selector: string): void {
+		this.#selectorQuarantineStreaks.delete(this.#normalizeSuppressedSelector(selector));
+	}
+
+	/**
+	 * Check if a model selector is currently suppressed due to rate limits or quarantine.
 	 */
 	isSelectorSuppressed(selector: string): boolean {
-		const normalizedSelector = normalizeSuppressedSelector(
-			selector,
-			(provider, id) => this.find(provider, id) !== undefined,
-		);
+		const normalizedSelector = this.#normalizeSuppressedSelector(selector);
 		const suppressedUntil = this.#suppressedSelectors.get(normalizedSelector);
 		if (!suppressedUntil) return false;
 		if (suppressedUntil <= Date.now()) {
@@ -6537,22 +6574,32 @@ export class ModelRegistry {
 	}
 
 	/**
-	 * Clear the cooldown suppression for one selector after an explicit user selection.
+	 * Clear the cooldown suppression and quarantine streak for one selector after an explicit user selection.
 	 */
 	clearSuppressedSelector(selector: string): void {
-		this.#suppressedSelectors.delete(
-			normalizeSuppressedSelector(selector, (provider, id) => this.find(provider, id) !== undefined),
-		);
+		const normalizedSelector = this.#normalizeSuppressedSelector(selector);
+		this.#suppressedSelectors.delete(normalizedSelector);
+		this.#selectorQuarantineStreaks.delete(normalizedSelector);
 	}
 
 	/**
-	 * Clear all cooldown suppressions recorded via {@link suppressSelector}.
+	 * Clear all cooldown suppressions and quarantine streaks recorded via {@link suppressSelector} / {@link quarantineSelector}.
 	 * Used to reset retry-fallback cooldown state without a full {@link refresh}.
 	 */
 	clearSuppressedSelectors(): void {
 		this.#suppressedSelectors.clear();
+		this.#selectorQuarantineStreaks.clear();
 	}
 }
+
+/** Quarantine cooldown tiers aligned with QUOTA_EXHAUSTED (30m) and CANDIDATE_REJECTION (5m). */
+const QUARANTINE_COOLDOWN_MS = {
+	billing: [30 * 60 * 1000, 60 * 60 * 1000, 6 * 60 * 60 * 1000],
+	"permanent-400": [5 * 60 * 1000, 30 * 60 * 1000, 2 * 60 * 60 * 1000],
+} as const;
+const QUARANTINE_STREAK_RESET_MS = 24 * 60 * 60 * 1000;
+
+export type SelectorQuarantineKind = keyof typeof QUARANTINE_COOLDOWN_MS;
 
 /**
  * The registry a mirror reflects (on another thread), as the mirror sees it:

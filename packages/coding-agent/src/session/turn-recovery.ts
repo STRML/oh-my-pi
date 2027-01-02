@@ -9,6 +9,7 @@ import {
 	type ThinkingLevel,
 } from "@oh-my-pi/pi-agent-core";
 import type {
+	Api,
 	AssistantMessage,
 	AssistantRetryRecovery,
 	AssistantRetryRecoveryKind,
@@ -37,7 +38,7 @@ import {
 } from "@oh-my-pi/pi-catalog/model-thinking";
 import { isUnexpectedSocketCloseMessage, logger, prompt, sleepLong, sleepUntil } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
-import type { ModelRegistry } from "../config/model-registry";
+import type { ModelRegistry, SelectorQuarantineKind } from "../config/model-registry";
 import { formatModelStringWithRouting, resolveModelOverride } from "../config/model-resolver";
 
 import type { Settings } from "../config/settings";
@@ -89,6 +90,7 @@ import {
 import {
 	type ActiveRetryFallbackState,
 	calculateRetryBackoffDelayMs,
+	filterSuppressedRetryFallbackCandidates,
 	findRetryFallbackCandidates,
 	formatRetryFallbackBaseSelector,
 	formatRetryFallbackSelector,
@@ -162,6 +164,49 @@ const PREMATURE_STREAM_CLOSE_ERROR_RE =
 // (`code=upstream_stream_truncated`, as Codex and Anthropic diagnostics render
 // it): the transport, not the model, ended the turn.
 const GATEWAY_STREAM_TRUNCATION_ERROR_RE = /\bcode=upstream_stream_truncated\b/;
+const BILLING_ERROR_CODE_RE = /\b(?:type|code|param)=billing_(?:error|not_configured)(?=[\s)]|$)/i;
+const PERMANENT_MODEL_400_RE =
+	/\bis not a (?:valid |supported )?model\b|\bmodel\b[^\n]{0,80}?\bnot found\b|\bdoes not exist\b|\b(?:unknown|invalid|unsupported|decommissioned|deprecated) model\b|\bno such model\b|\bmodel_(?:not_found|decommissioned)\b/i;
+const PERMANENT_REQUEST_400_RE =
+	/\binvalid_request(?:_error)?\b|\bunsupported\b|\bnot supported\b|\bpayload(?:\s+is)?\s+(?:too large|rejected|invalid)\b|\brequest\s+(?:body\s+|entity\s+|payload\s+)?(?:too large|rejected)\b/i;
+
+/** Classifies billing (402 / billing_error) and non-transient 400 rejections eligible for quarantine cooldown. */
+export function classifyQuarantineKind(
+	errorStatus: number | undefined,
+	errorMessage: string,
+	api?: Api,
+	errorId?: number,
+): SelectorQuarantineKind | undefined {
+	const id = errorId ?? AIError.classifyMessage({ api, errorStatus, errorMessage });
+	const status = errorStatus ?? (id >= 100 && id <= 599 ? id : undefined) ?? AIError.status({ message: errorMessage });
+	if (isBillingCapUsageLimit(status, errorMessage) || BILLING_ERROR_CODE_RE.test(errorMessage)) {
+		return "billing";
+	}
+	if (status !== 400) return undefined;
+	if (
+		AIError.is(id, AIError.Flag.Transient) ||
+		AIError.is(id, AIError.Flag.ContextOverflow) ||
+		AIError.is(id, AIError.Flag.MalformedFunctionCall) ||
+		AIError.is(id, AIError.Flag.Grammar) ||
+		AIError.is(id, AIError.Flag.CacheControlUnsupported) ||
+		AIError.is(id, AIError.Flag.FastModeUnsupported) ||
+		AIError.is(id, AIError.Flag.StaleResponsesItem) ||
+		AIError.is(id, AIError.Flag.ContentBlocked) ||
+		AIError.is(id, AIError.Flag.UsageLimit) ||
+		AIError.isSignedContentRejection(api, { errorStatus: status, errorId: id, errorMessage }) ||
+		AIError.isResponsesRequestBodyReadTimeout({ api, errorMessage })
+	) {
+		return undefined;
+	}
+	if (
+		AIError.is(id, AIError.Flag.PayloadRejected) ||
+		PERMANENT_MODEL_400_RE.test(errorMessage) ||
+		PERMANENT_REQUEST_400_RE.test(errorMessage)
+	) {
+		return "permanent-400";
+	}
+	return undefined;
+}
 
 /**
  * Bare abort sentinels with no provider reason: our own `"Request was aborted"`
@@ -504,6 +549,8 @@ export class TurnRecovery {
 	#closingRetry: { settled: Promise<void>; releaseExtensionWait: () => void } | undefined;
 	/** Fallback candidates the context-fit guard skipped while handling the current retryable error. */
 	#contextFitRejections: string[] = [];
+	/** Fallback candidates skipped due to active cooldown/quarantine during the current retry saga. */
+	#cooldownRejections = new Set<string>();
 	#genericAbortStreak = 0;
 	/**
 	 * Selectors a classifier refusal has already moved off in the current retry saga; see the walk
@@ -836,6 +883,7 @@ export class TurnRecovery {
 		this.#requestBodyReadTimeoutRecoveryPromptSequence = undefined;
 		const model = this.#host.model();
 		if (model) {
+			this.#host.modelRegistry.clearSelectorQuarantineStreak(formatModelStringWithRouting(model));
 			const level = this.#host.thinkingLevel();
 			this.#lastServed = {
 				attribution: {
@@ -1205,6 +1253,7 @@ export class TurnRecovery {
 	resolveRetry(): void {
 		this.#refusalWalkTried.clear();
 		this.#fallbackWalkTried.clear();
+		this.#cooldownRejections.clear();
 		this.#reasoningRefusalRetriedModel = undefined;
 		this.#accountPolicyRotationsRemaining.clear();
 		if (this.#retryResolve) {
@@ -2475,8 +2524,21 @@ export class TurnRecovery {
 		return this.#host.modelRegistry.isSelectorSuppressed(selector.raw);
 	}
 
-	/** Records the cooldown that should suppress a failing selector. */
-	noteRetryFallbackCooldown(currentSelector: string, retryAfterMs: number | undefined, errorMessage: string): void {
+	/** Records the cooldown or escalating quarantine that should suppress a failing selector. */
+	noteRetryFallbackCooldown(
+		currentSelector: string,
+		retryAfterMs: number | undefined,
+		errorMessage: string,
+		errorStatus?: number,
+	): void {
+		const quarantineKind = classifyQuarantineKind(errorStatus, errorMessage, this.#host.model()?.api);
+		if (quarantineKind) {
+			const quarantineMs = this.#host.modelRegistry.quarantineSelector(currentSelector, quarantineKind);
+			if (retryAfterMs !== undefined && retryAfterMs > quarantineMs) {
+				this.#host.modelRegistry.suppressSelector(currentSelector, Date.now() + retryAfterMs);
+			}
+			return;
+		}
 		let cooldownMs = retryAfterMs;
 		if (!cooldownMs || cooldownMs <= 0) {
 			const reason = parseRateLimitReason(errorMessage);
@@ -2941,147 +3003,112 @@ export class TurnRecovery {
 		const leftKey = sourceModel
 			? this.#fallbackWalkKey(sourceModel, this.#host.configuredThinkingLevel())
 			: undefined;
-		for (const role of this.retryFallbackChainKeys(currentSelector)) {
-			for (const selector of this.findRetryFallbackCandidates(role, currentSelector, undefined, options)) {
-				if (this.isRetryFallbackSelectorSuppressed(selector)) continue;
-				// A refusal walk visits any one model at most once per turn. Without this a
-				// pair of chains naming each other alternates: each hop is a model the walk
-				// has already been refused on, and the budget no longer stops it.
-				if (options?.refusalWalk && this.#refusalWalkTried.has(formatRetryFallbackBaseSelector(selector))) continue;
-				const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
-				const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
-				if (!candidate) continue;
-				if (cfgOffline.get(this.#host.settings) && candidate.provider !== sourceModel?.provider) continue;
-				// A model this saga already left is not a fresh chance: its failure was
-				// not the cooldown's, so re-entering it only re-runs the same failed
-				// request while the switch resets the retry budget (`A -> B -> A`).
-				// `wrapAround` is the long-usage-limit last resort: it deliberately
-				// revisits earlier cross-provider entries, whose cooldowns keep those
-				// revisits finite instead of this walk set.
-				if (
-					!options?.wrapAround &&
-					this.#fallbackWalkTried.has(this.#fallbackWalkKey(candidate, selector.thinkingLevel))
+		const tryCandidate = async (role: string, selector: RetryFallbackSelector): Promise<boolean> => {
+			if (options?.refusalWalk && this.#refusalWalkTried.has(formatRetryFallbackBaseSelector(selector)))
+				return false;
+			const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
+			const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
+			if (!candidate) return false;
+			if (cfgOffline.get(this.#host.settings) && candidate.provider !== sourceModel?.provider) return false;
+			if (
+				!options?.wrapAround &&
+				this.#fallbackWalkTried.has(this.#fallbackWalkKey(candidate, selector.thinkingLevel))
+			)
+				return false;
+			if (this.#isNoOpRetryFallback(candidate, selector)) return false;
+			if (options?.exhaustedQuotaProvider === candidate.provider && getModelPricingStatus(candidate) === "fixed") {
+				return false;
+			}
+			const canRedeemFallbackCredit =
+				creditHandle !== undefined &&
+				candidate.api === "anthropic-messages" &&
+				candidate.provider === failedMessage.provider &&
+				creditTargets.includes(candidate.id) &&
+				Date.now() < creditHandle.expiresAt;
+			const creditLive =
+				creditHandle !== undefined && creditTargets.length > 0 && Date.now() < creditHandle.expiresAt;
+			const refusalKeepsCredit = options?.refusalWalk === true && creditLive;
+			if (
+				(signerRetryRemains || refusalKeepsCredit) &&
+				!canRedeemFallbackCredit &&
+				candidate.api === "anthropic-messages" &&
+				latestAssistant?.api === "anthropic-messages" &&
+				latestAssistant.provider === candidate.provider &&
+				latestAssistant.model !== candidate.id &&
+				latestAssistant.content.some(
+					block =>
+						(block.type === "thinking" && Boolean(block.thinkingSignature?.trim())) ||
+						block.type === "redactedThinking",
 				)
-					continue;
-				// A candidate that would leave the request exactly as it is — same
-				// routed model, same effective thinking level — is not a switch, and
-				// must never be applied: `findRetryFallbackCandidates` excludes the
-				// current model by selector STRING, while what gets applied is what
-				// `resolveModelOverride` resolves that string to, clamped. When those
-				// disagree, the swap "succeeds" onto the failing request, the caller
-				// sets `switchedModel`, and the retry budget is reset to 1 on every
-				// failure — an unbounded retry loop against a model that cannot work.
-				if (this.#isNoOpRetryFallback(candidate, selector)) continue;
-				// A provider quota bills only priced models; OpenCode Go's free models keep
-				// answering once its usage limit is reached (issue #23359).
-				if (
-					options?.exhaustedQuotaProvider === candidate.provider &&
-					getModelPricingStatus(candidate) === "fixed"
-				) {
-					continue;
-				}
-				// Redeeming Anthropic fallback credit replays the refused request's frozen
-				// body; the server validates thinking blocks across the boundary itself
-				// using the credit token.
-				const canRedeemFallbackCredit =
-					creditHandle !== undefined &&
-					candidate.api === "anthropic-messages" &&
-					candidate.provider === failedMessage.provider &&
-					creditTargets.includes(candidate.id) &&
-					Date.now() < creditHandle.expiresAt;
-				// Anthropic signatures and redacted blocks are model-bound, while the
-				// latest assistant response must remain byte-identical. While another
-				// attempt on the model that signed them is still allowed, prefer it to a
-				// same-provider model switch, which satisfies neither constraint; a later
-				// cross-provider candidate's message transform can demote the foreign
-				// thinking safely. A refusal, an account-policy denial, a non-retryable
-				// error, a wait past `retry.maxDelayMs` or a spent budget makes no such
-				// attempt, and, when `retry.rateLimitWalksChain` is on, a rate limit on
-				// the signer makes only a futile one, so the chain moves to the
-				// candidate.
-				// A classifier refusal is one of those: the source model declines the same
-				// request again, and Anthropic's documented retry for a refusal resends
-				// the history unchanged on another Claude model, which drops the thinking
-				// blocks it cannot read (preserved thinking, "Switching models
-				// mid-conversation").
-				// While the refusal's fallback credit can still be redeemed, only its
-				// targets pass, so an earlier non-target entry cannot forfeit the credit.
-				// An Anthropic-compatible proxy that will not verify a sibling model's
-				// signature is covered by the transport, not by skipping the hop: the
-				// `Invalid signature in thinking block` 400 escalates to a retry that
-				// replays no thinking and succeeds, and the session stops replaying it
-				// afterwards.
-				const creditLive =
-					creditHandle !== undefined && creditTargets.length > 0 && Date.now() < creditHandle.expiresAt;
-				const refusalKeepsCredit = options?.refusalWalk === true && creditLive;
-				if (
-					(signerRetryRemains || refusalKeepsCredit) &&
-					!canRedeemFallbackCredit &&
-					candidate.api === "anthropic-messages" &&
-					latestAssistant?.api === "anthropic-messages" &&
-					latestAssistant.provider === candidate.provider &&
-					latestAssistant.model !== candidate.id &&
-					latestAssistant.content.some(
-						block =>
-							(block.type === "thinking" && Boolean(block.thinkingSignature?.trim())) ||
-							block.type === "redactedThinking",
-					)
-				) {
+			) {
+				return false;
+			}
+			const ceiling = this.#host.thinkingLevelCeiling(candidate);
+			if (ceiling !== undefined && !modelSupportsEffortCeiling(candidate, ceiling)) return false;
+			if (!this.#host.contextFitsModel(candidate, options?.preserveFailedTurn ? undefined : failedMessage)) {
+				this.#contextFitRejections.push(`${candidate.provider}/${candidate.id}`);
+				return false;
+			}
+			let apiKey: string | undefined;
+			try {
+				apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
+			} catch (error) {
+				if (!(error instanceof AIError.MissingApiKeyError)) throw error;
+			}
+			if (!apiKey) return false;
+			const previousEditMode = this.#host.resolveActiveEditMode();
+			const previousSystemPrompt = [...this.#host.agent.state.systemPrompt];
+			const previousTools = [...this.#host.agent.state.tools];
+			const previousWireTools = this.#host.agent.wireTools?.tools;
+			const applied = await this.applyRetryFallbackCandidate(role, selector, currentSelector, {
+				...options,
+				cause: failedTurnFallbackCause(failedMessage),
+			});
+			const { systemPrompt, tools } = this.#host.agent.state;
+			const requestSurfaceUnchanged =
+				this.#host.resolveActiveEditMode() === previousEditMode &&
+				Bun.deepEquals(systemPrompt, previousSystemPrompt) &&
+				tools.length === previousTools.length &&
+				tools.every((tool, index) => tool === previousTools[index]) &&
+				Bun.deepEquals(this.#host.agent.wireTools?.tools, previousWireTools);
+			if (
+				applied &&
+				options?.pinFallback === true &&
+				creditHandle !== undefined &&
+				canRedeemFallbackCredit &&
+				requestSurfaceUnchanged
+			) {
+				this.#activeFallbackCreditRedemption = {
+					targetSelector: `${candidate.provider}/${candidate.id}`,
+					handle: creditHandle,
+				};
+			}
+			if (applied && leftKey) this.#fallbackWalkTried.add(leftKey);
+			return applied;
+		};
+		const candidatesByRole: Array<{ role: string; candidates: RetryFallbackSelector[] }> = [];
+		let sawUnsuppressed = false;
+		for (const role of this.retryFallbackChainKeys(currentSelector)) {
+			const candidates = this.findRetryFallbackCandidates(role, currentSelector, undefined, options);
+			candidatesByRole.push({ role, candidates });
+			for (const selector of candidates) {
+				if (this.isRetryFallbackSelectorSuppressed(selector)) {
+					this.#cooldownRejections.add(formatRetryFallbackBaseSelector(selector));
 					continue;
 				}
-				// A candidate whose effort floor exceeds the per-spawn ceiling would be
-				// clamped UP past the cap by its model floor — skip it entirely.
-				const ceiling = this.#host.thinkingLevelCeiling(candidate);
-				if (ceiling !== undefined && !modelSupportsEffortCeiling(candidate, ceiling)) continue;
-				// Skip a candidate whose window cannot hold the retry context. The
-				// failed assistant is excluded only when retry removes it; preserved
-				// unexecuted-tool turns remain part of the request (issue #8065).
-				if (!this.#host.contextFitsModel(candidate, options?.preserveFailedTurn ? undefined : failedMessage)) {
-					this.#contextFitRejections.push(`${candidate.provider}/${candidate.id}`);
-					continue;
+				sawUnsuppressed = true;
+				if (await tryCandidate(role, selector)) return true;
+			}
+		}
+		if (!sawUnsuppressed && !options?.wrapAround) {
+			for (const { role, candidates } of candidatesByRole) {
+				const filtered = filterSuppressedRetryFallbackCandidates(candidates, selector =>
+					this.isRetryFallbackSelectorSuppressed(selector),
+				);
+				if (!filtered.allSuppressedFallback) continue;
+				for (const selector of filtered.candidates) {
+					if (await tryCandidate(role, selector)) return true;
 				}
-				// A session restricted to an OAuth account pool throws for a provider
-				// none of its pooled accounts can serve; that candidate is unavailable,
-				// exactly like one without a credential.
-				let apiKey: string | undefined;
-				try {
-					apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
-				} catch (error) {
-					if (!(error instanceof AIError.MissingApiKeyError)) throw error;
-				}
-				if (!apiKey) continue;
-				const previousEditMode = this.#host.resolveActiveEditMode();
-				const previousSystemPrompt = [...this.#host.agent.state.systemPrompt];
-				const previousTools = [...this.#host.agent.state.tools];
-				const previousWireTools = this.#host.agent.wireTools?.tools;
-				const applied = await this.applyRetryFallbackCandidate(role, selector, currentSelector, {
-					...options,
-					cause: failedTurnFallbackCause(failedMessage),
-				});
-				// Redemption replays the refused request's frozen `system` and `tools`. If the
-				// swap rebuilt either, the fallback model would be prompted with, and call tools
-				// through, a surface the agent no longer runs: send a fresh request instead.
-				const { systemPrompt, tools } = this.#host.agent.state;
-				const requestSurfaceUnchanged =
-					this.#host.resolveActiveEditMode() === previousEditMode &&
-					Bun.deepEquals(systemPrompt, previousSystemPrompt) &&
-					tools.length === previousTools.length &&
-					tools.every((tool, index) => tool === previousTools[index]) &&
-					Bun.deepEquals(this.#host.agent.wireTools?.tools, previousWireTools);
-				if (
-					applied &&
-					options?.pinFallback === true &&
-					creditHandle !== undefined &&
-					canRedeemFallbackCredit &&
-					requestSurfaceUnchanged
-				) {
-					this.#activeFallbackCreditRedemption = {
-						targetSelector: `${candidate.provider}/${candidate.id}`,
-						handle: creditHandle,
-					};
-				}
-				if (applied && leftKey) this.#fallbackWalkTried.add(leftKey);
-				return applied;
 			}
 		}
 
@@ -3863,7 +3890,7 @@ export class TurnRecovery {
 				(!waitForSiblingCredential || billingCap) &&
 				!refusalWalkRepeats &&
 				!this.#isFirstAttemptMidStreamTransportDrop(message, id, retryBudgetExhausted) &&
-				!(retryAfterFits && !retryBudgetExhausted && !capacityUnavailable && !rateLimitWalksChain)
+				!(retryAfterFits && !retryBudgetExhausted && !capacityUnavailable && !rateLimitWalksChain && !billingCap)
 			) {
 				if (classifierRefusal) {
 					this.#refusalWalkTried.add(refusalWalkKey);
@@ -3874,7 +3901,12 @@ export class TurnRecovery {
 					// to a still-exhausted primary. A switched credential means a
 					// sibling is free now, and that wait covers only the spent one.
 					const usageCooldownMs = recordedUsageLimitOutcome?.switchedCredential ? undefined : usageLimitWaitMs;
-					this.noteRetryFallbackCooldown(currentSelector, usageCooldownMs ?? parsedRetryAfterMs, errorMessage);
+					this.noteRetryFallbackCooldown(
+						currentSelector,
+						usageCooldownMs ?? parsedRetryAfterMs,
+						errorMessage,
+						message.errorStatus,
+					);
 				}
 				switchedModel = await this.#tryRetryModelFallback(currentSelector, message, {
 					exhaustedQuotaProvider: longUsageLimitFallback ? currentModel.provider : undefined,
@@ -3971,7 +4003,14 @@ export class TurnRecovery {
 				? `Fallback skipped for context fit: ${this.#contextFitRejections.join(", ")}.`
 				: undefined;
 		if (fitSkipped) logger.warn(fitSkipped, { sessionId });
-		const withFitSkipped = (error: string): string => (fitSkipped ? `${error}\n\n${fitSkipped}` : error);
+		const cooldownSkipped =
+			!switchedModel && !switchedCredential && this.#cooldownRejections.size > 0
+				? `Fallback candidates in cooldown: ${Array.from(this.#cooldownRejections).join(", ")}.`
+				: undefined;
+		const withFitSkipped = (error: string): string => {
+			const notes = [fitSkipped, cooldownSkipped].filter((note): note is string => note !== undefined);
+			return notes.length > 0 ? `${error}\n\n${notes.join("\n")}` : error;
+		};
 		if (retryBudgetExhausted && staleUsageLimit) {
 			// The spent attempts and their backoff belong to the replaced provider.
 			// Give the selected model its first request without inheriting the old
@@ -4059,8 +4098,10 @@ export class TurnRecovery {
 					// A billing cap has no wait to report — the account is out of
 					// money — so the message the user acts on is the provider's own.
 					finalError: billingCap
-						? errorMessage
-						: `${delayMs === parsedRetryAfterMs ? "Provider requested" : "Retry requires"} ${Math.ceil(delayMs)}ms wait, exceeds retry.maxDelayMs (${maxDelayMs}ms).${fitSkipped ? ` ${fitSkipped}` : ""} Original error: ${errorMessage}`,
+						? cooldownSkipped
+							? `${errorMessage}\n\n${cooldownSkipped}`
+							: errorMessage
+						: `${delayMs === parsedRetryAfterMs ? "Provider requested" : "Retry requires"} ${Math.ceil(delayMs)}ms wait, exceeds retry.maxDelayMs (${maxDelayMs}ms).${fitSkipped ? ` ${fitSkipped}` : ""}${cooldownSkipped ? ` ${cooldownSkipped}` : ""} Original error: ${errorMessage}`,
 				},
 				{ terminalTurn: message },
 			);

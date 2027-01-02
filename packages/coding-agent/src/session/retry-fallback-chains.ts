@@ -708,3 +708,23 @@ export function findRetryFallbackCandidates(
 	}
 	return chain;
 }
+
+/** Result of filtering suppressed candidates from a fallback chain. */
+export interface FilteredRetryFallbackCandidates {
+	candidates: RetryFallbackSelector[];
+	allSuppressedFallback: boolean;
+}
+
+/**
+ * Filter suppressed candidates while preserving the last entry of a non-empty
+ * chain when every candidate is in cooldown, preventing empty unrecoverable chains.
+ */
+export function filterSuppressedRetryFallbackCandidates(
+	candidates: readonly RetryFallbackSelector[],
+	isSuppressed: (selector: RetryFallbackSelector) => boolean,
+): FilteredRetryFallbackCandidates {
+	if (candidates.length === 0) return { candidates: [], allSuppressedFallback: false };
+	const unsuppressed = candidates.filter(candidate => !isSuppressed(candidate));
+	if (unsuppressed.length > 0) return { candidates: unsuppressed, allSuppressedFallback: false };
+	return { candidates: [candidates[candidates.length - 1]], allSuppressedFallback: true };
+}

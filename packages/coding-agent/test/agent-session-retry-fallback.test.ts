@@ -21,6 +21,7 @@ import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { USER_INTERRUPT_LABEL, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { classifyQuarantineKind } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { cfgRetryUsageReservePolicy } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { computerTurnInFlight, registerComputerController } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
 import { editVariantForModel } from "@oh-my-pi/pi-coding-agent/utils/edit-mode";
@@ -4583,5 +4584,188 @@ describe("AgentSession retry fallback", () => {
 
 		expect(routes).toContain("openrouter/z-ai/glm-4.7@chutes");
 		expect(lastAssistant(session).stopReason).not.toBe("error");
+	});
+
+	describe("quarantine cooldowns and last-fallback guard", () => {
+		const MIN = 60 * 1000;
+		const HOUR = 60 * MIN;
+
+		it.each([
+			{ status: 402, message: "402 Insufficient Balance", expected: "billing" },
+			{ status: 402, message: "Payment Required", expected: "billing" },
+			{
+				status: 400,
+				message: "400 Billing verification failed (type=billing_error param=billing_not_configured)",
+				expected: "billing",
+			},
+			{ status: 400, message: "400 invalid_request_error: model_not_found: dead-model", expected: "permanent-400" },
+			{ status: 400, message: "400 Payload too large (1MB upload)", expected: "permanent-400" },
+			{
+				status: 402,
+				message: "402 This request would exceed your available credits given your current in-flight requests",
+				expected: undefined,
+			},
+			{
+				status: 400,
+				message:
+					"400 invalid_request_error: messages.1.content.5: `thinking` or `redacted_thinking` blocks in the latest assistant message cannot be modified",
+				api: "anthropic-messages" as Api,
+				expected: undefined,
+			},
+			{ status: 400, message: "400 invalid_request_error: prompt is too long", expected: undefined },
+			{ status: 429, message: "429 rate_limit_error retry-after-ms=1000", expected: undefined },
+			{ status: 503, message: "503 Service Unavailable", expected: undefined },
+		])("classifies ($status, $message) as $expected", ({ status, message, api, expected }) => {
+			expect(classifyQuarantineKind(status, message, api)).toBe(expected);
+		});
+
+		it("escalates billing and permanent-400 quarantine streaks and never shortens an active cooldown", () => {
+			let now = Date.now();
+			vi.spyOn(Date, "now").mockImplementation(() => now);
+			expect(h.registry.quarantineSelector(MINI, "billing")).toBe(30 * MIN);
+			h.registry.suppressSelector(MINI, now + 1_000);
+			now += 20 * MIN;
+			expect(h.registry.isSelectorSuppressed(MINI)).toBe(true);
+			now += 10 * MIN;
+			expect(h.registry.isSelectorSuppressed(MINI)).toBe(false);
+			expect(h.registry.quarantineSelector(MINI, "billing")).toBe(60 * MIN);
+			now += 60 * MIN;
+			expect(h.registry.quarantineSelector(MINI, "billing")).toBe(6 * HOUR);
+			h.registry.clearSelectorQuarantineStreak(MINI);
+			now += 6 * HOUR;
+			expect(h.registry.quarantineSelector(MINI, "billing")).toBe(30 * MIN);
+			now += 25 * HOUR;
+			expect(h.registry.quarantineSelector(MINI, "permanent-400")).toBe(5 * MIN);
+			now += 5 * MIN;
+			expect(h.registry.quarantineSelector(MINI, "permanent-400")).toBe(30 * MIN);
+			now += 30 * MIN;
+			expect(h.registry.quarantineSelector(MINI, "permanent-400")).toBe(2 * HOUR);
+			h.registry.clearSuppressedSelector(MINI);
+			expect(h.registry.isSelectorSuppressed(MINI)).toBe(false);
+		});
+
+		it("quarantines HTTP 402 even with a short retry-after-ms and skips it on subsequent turns", async () => {
+			let now = Date.now();
+			vi.spyOn(Date, "now").mockImplementation(() => now);
+			mockSchedulerWaitWithClock();
+			vi.spyOn(h.registry.authStorage.limits, "markReached").mockResolvedValue({ switched: false });
+			const first = h.fallback({
+				model: SONNET,
+				chains: { [SONNET]: [MINI, GPT4O] },
+				roles: {},
+				settings: { "retry.maxRetries": 1, "retry.baseDelayMs": 1 },
+				respond: {
+					[SONNET]: { throw: "503 Service Unavailable" },
+					[MINI]: { throw: "402 Insufficient Balance retry-after-ms=1000" },
+				},
+			});
+			await turn(first.session, "hit 402 fallback");
+			expect(first.requested).toEqual([SONNET, MINI, GPT4O]);
+			expect(lastAssistant(first.session).stopReason).toBe("stop");
+			now += 60_000;
+			expect(h.registry.isSelectorSuppressed(MINI)).toBe(true);
+
+			const second = h.fallback({
+				model: SONNET,
+				chains: { [SONNET]: [MINI, GPT4O] },
+				roles: {},
+				settings: { "retry.maxRetries": 1, "retry.baseDelayMs": 1 },
+				respond: { [SONNET]: { throw: "503 Service Unavailable" } },
+			});
+			await turn(second.session, "skip quarantined 402 model");
+			expect(second.requested).toEqual([SONNET, GPT4O]);
+		});
+
+		it("quarantines permanent 400 rejections while preserving short transient 429 cooldowns", async () => {
+			let now = Date.now();
+			vi.spyOn(Date, "now").mockImplementation(() => now);
+			mockSchedulerWaitWithClock();
+			const run = h.fallback({
+				model: SONNET,
+				chains: { [SONNET]: [MINI, GPT4O] },
+				roles: {},
+				settings: { "retry.maxRetries": 1, "retry.baseDelayMs": 1 },
+				respond: {
+					[SONNET]: { throw: "503 Service Unavailable" },
+					[MINI]: { throw: "400 invalid_request_error: model_not_found: dead-model" },
+				},
+			});
+			await turn(run.session, "hit permanent 400");
+			expect(run.requested).toEqual([SONNET, MINI, GPT4O]);
+			now += 60_000;
+			expect(h.registry.isSelectorSuppressed(MINI)).toBe(true);
+			now += 4 * MIN;
+			expect(h.registry.isSelectorSuppressed(MINI)).toBe(false);
+
+			const rateLimited = h.fallback({
+				model: GPT4O,
+				chains: { [GPT4O]: [FLASH] },
+				roles: {},
+				settings: { "retry.maxRetries": 1, "retry.baseDelayMs": 1 },
+				respond: { [GPT4O]: { throw: "429 rate_limit_error retry-after-ms=1000" } },
+			});
+			await turn(rateLimited.session, "hit transient 429");
+			expect(h.registry.isSelectorSuppressed(GPT4O)).toBe(true);
+			now += 2_000;
+			expect(h.registry.isSelectorSuppressed(GPT4O)).toBe(false);
+		});
+
+		it("allows the last fallback when all alternatives are in cooldown and stops cleanly if it also fails", async () => {
+			const now = Date.now();
+			vi.spyOn(Date, "now").mockImplementation(() => now);
+			mockSchedulerWaitWithClock();
+			vi.spyOn(h.registry.authStorage.limits, "markReached").mockResolvedValue({ switched: false });
+			h.registry.suppressSelector(MINI, now + HOUR);
+			h.registry.suppressSelector(GPT4O, now + HOUR);
+
+			const recovered = h.fallback({
+				model: SONNET,
+				chains: { [SONNET]: [MINI, GPT4O] },
+				roles: {},
+				settings: { "retry.maxRetries": 1, "retry.baseDelayMs": 1 },
+				respond: { [SONNET]: { throw: "402 Insufficient Balance" } },
+			});
+			await turn(recovered.session, "recover via last fallback");
+			expect(recovered.requested).toEqual([SONNET, GPT4O]);
+			expect(lastAssistant(recovered.session).stopReason).toBe("stop");
+
+			h.registry.suppressSelector(MINI, now + HOUR);
+			h.registry.suppressSelector(GPT4O, now + HOUR);
+			const exhausted = h.fallback({
+				model: SONNET,
+				chains: { [SONNET]: [MINI, GPT4O] },
+				roles: {},
+				settings: { "retry.maxRetries": 1, "retry.baseDelayMs": 1 },
+				respond: {
+					[SONNET]: { throw: "402 Insufficient Balance" },
+					[GPT4O]: { throw: "402 Insufficient Balance" },
+				},
+			});
+			await turn(exhausted.session, "all fallbacks fail");
+			expect(exhausted.requested).toEqual([SONNET, GPT4O]);
+			const ends = exhausted.events("auto_retry_end");
+			expect(ends).toHaveLength(1);
+			expect(ends[0]?.success).toBe(false);
+			expect(ends[0]?.finalError).toContain("Fallback candidates in cooldown:");
+			expect(ends[0]?.finalError).toContain(MINI);
+			expect(ends[0]?.finalError).toContain(GPT4O);
+
+			h.registry.clearSuppressedSelectors();
+			h.registry.suppressSelector(SONNET, now + HOUR);
+			h.registry.suppressSelector(MINI, now + HOUR);
+			const cyclic = h.fallback({
+				model: SONNET,
+				chains: { [SONNET]: [MINI], [MINI]: [SONNET] },
+				roles: {},
+				settings: { "retry.maxRetries": 1, "retry.baseDelayMs": 1 },
+				respond: model => {
+					if (cyclic.requested.length >= 4) throw new Error(`Infinite loop: ${cyclic.requested.join(" -> ")}`);
+					return { throw: `402 Insufficient Balance on ${sel(model)}` };
+				},
+			});
+			await turn(cyclic.session, "cyclic all suppressed");
+			expect(cyclic.requested).toEqual([SONNET, MINI]);
+			expect(cyclic.events("auto_retry_end")).toMatchObject([{ success: false }]);
+		});
 	});
 });
