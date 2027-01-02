@@ -4646,8 +4646,10 @@ describe("AgentSession retry fallback", () => {
 			expect(h.registry.quarantineSelector(MINI, "billing")).toBe(60 * MIN);
 			now += 60 * MIN;
 			expect(h.registry.quarantineSelector(MINI, "billing")).toBe(6 * HOUR);
-			h.registry.clearSelectorQuarantineStreak(MINI);
-			now += 6 * HOUR;
+			now += 12 * HOUR;
+			expect(h.registry.quarantineSelector(MINI, "billing")).toBe(6 * HOUR);
+			h.registry.clearSuppressedSelector(MINI);
+			expect(h.registry.isSelectorSuppressed(MINI)).toBe(false);
 			expect(h.registry.quarantineSelector(MINI, "billing")).toBe(30 * MIN);
 			now += 30 * MIN;
 			expect(h.registry.quarantineSelector(MINI, "billing")).toBe(60 * MIN);
@@ -4675,11 +4677,25 @@ describe("AgentSession retry fallback", () => {
 			vi.spyOn(Date, "now").mockImplementation(() => now);
 			mockSchedulerWaitWithClock();
 			vi.spyOn(h.registry.authStorage.limits, "markReached").mockResolvedValue({ switched: false });
+			const direct = h.fallback({
+				model: SONNET,
+				chains: { [SONNET]: [MINI] },
+				roles: {},
+				settings: { "retry.maxRetries": 1, "retry.baseDelayMs": 1, "retry.maxDelayMs": 500 },
+				respond: { [SONNET]: { throw: "402 Insufficient Balance retry-after-ms=50" } },
+			});
+			await turn(direct.session, "direct 402 with retry-after under cap");
+			expect(direct.requested).toEqual([SONNET, MINI]);
+			expect(lastAssistant(direct.session).stopReason).toBe("stop");
+			now += 60_000;
+			expect(h.registry.isSelectorSuppressed(SONNET)).toBe(true);
+			h.registry.clearSuppressedSelectors();
+
 			const first = h.fallback({
 				model: SONNET,
 				chains: { [SONNET]: [MINI, GPT4O] },
 				roles: {},
-				settings: { "retry.maxRetries": 1, "retry.baseDelayMs": 1, "retry.maxDelayMs": 500 },
+				settings: { "retry.maxRetries": 2, "retry.baseDelayMs": 1, "retry.maxDelayMs": 500 },
 				respond: {
 					[SONNET]: { throw: "503 Service Unavailable" },
 					[MINI]: { throw: "402 Insufficient Balance retry-after-ms=50" },
@@ -4695,7 +4711,7 @@ describe("AgentSession retry fallback", () => {
 				model: SONNET,
 				chains: { [SONNET]: [MINI, GPT4O] },
 				roles: {},
-				settings: { "retry.maxRetries": 1, "retry.baseDelayMs": 1, "retry.maxDelayMs": 500 },
+				settings: { "retry.maxRetries": 2, "retry.baseDelayMs": 1, "retry.maxDelayMs": 500 },
 				respond: { [SONNET]: { throw: "503 Service Unavailable" } },
 			});
 			await turn(second.session, "skip quarantined 402 model");

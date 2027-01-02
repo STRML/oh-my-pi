@@ -6555,11 +6555,6 @@ export class ModelRegistry {
 		return cooldownMs;
 	}
 
-	/** Clear the repeated-failure quarantine streak after a selector serves a turn. */
-	clearSelectorQuarantineStreak(selector: string): void {
-		this.#selectorQuarantineStreaks.delete(this.#normalizeSuppressedSelector(selector));
-	}
-
 	/**
 	 * Check if a model selector is currently suppressed due to rate limits or quarantine.
 	 */
